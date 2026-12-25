@@ -29,8 +29,8 @@ func LocalTranscript(ctx context.Context, cfg config.Config, session *db.Session
 		session.ParentSessionID != nil || len(session.ParentSessionIDs) > 0 || session.ForkedFromSessionID != "" {
 		return "", nil, errors.New("a complete standalone session with a local original is required")
 	}
-	if agent != parser.AgentClaude || !capture.ValidUUID(id) {
-		return "", nil, errors.New("only native Claude sessions can be published")
+	if agent != parser.AgentClaude && agent != parser.AgentCodex {
+		return "", nil, errors.New("only native Claude and Codex sessions can be published")
 	}
 	name := *session.FilePath
 	if !ownsLocalFile(cfg, session, agent, name) {
@@ -53,8 +53,19 @@ func LocalTranscript(ctx context.Context, cfg config.Config, session *db.Session
 	key := filepath.ToSlash(rel)
 	parts := strings.Split(key, "/")
 	provider, ok := parser.S3ProviderFor(agent)
-	if !ok || len(parts) != 2 || parts[1] != id+".jsonl" || !provider.S3Scanner().Keep(key, parts) {
+	if !ok || provider.S3SessionID(key) != id || !provider.S3Scanner().Keep(key, parts) {
 		return "", nil, errors.New("unsupported native transcript path")
+	}
+	switch agent {
+	case parser.AgentClaude:
+		if len(parts) != 2 || !capture.ValidUUID(id) || parts[1] != id+".jsonl" {
+			return "", nil, errors.New("unsupported native Claude transcript path")
+		}
+	case parser.AgentCodex:
+		date, stamp, err := codexDate(key)
+		if err != nil || stamp == "" || date != strings.Join(parts[:len(parts)-1], "/") || !strings.HasSuffix(key, ".jsonl") || !capture.ValidUUID(strings.TrimPrefix(id, "codex:")) {
+			return "", nil, errors.New("expected a single dated, uncompressed Codex rollout")
+		}
 	}
 	root, err := os.OpenRoot(base)
 	if err != nil {
@@ -64,6 +75,12 @@ func LocalTranscript(ctx context.Context, cfg config.Config, session *db.Session
 	data, err := readIndexedTranscript(ctx, root, rel, indexedHash)
 	if err != nil {
 		return "", nil, err
+	}
+	if agent == parser.AgentCodex {
+		if err := checkCodexPublication(ctx, key, data); err != nil {
+			return "", nil, err
+		}
+		return key, data, nil
 	}
 	if _, err = root.Lstat(strings.TrimSuffix(rel, ".jsonl")); !errors.Is(err, os.ErrNotExist) {
 		return "", nil, errors.New("cannot publish Claude sessions with companion directories")
@@ -148,6 +165,50 @@ func checkClaudePublication(ctx context.Context, data []byte, id string) error {
 	}
 	if !found {
 		return errors.New("no messages for selected Claude session")
+	}
+	return nil
+}
+
+// Codex materialization knows how to follow history pages. A single native
+// object may be published only if it can stand on its own on the receiver.
+func checkCodexPublication(ctx context.Context, key string, data []byte) error {
+	page, err := inspectCodexPage(ctx, key, data)
+	if err != nil {
+		return err
+	}
+	if page.mode != "legacy" || page.base != nil || page.thread != page.rollout {
+		return errors.New("paged Codex history requires multiple files")
+	}
+	first := true
+	for line := range bytes.SplitSeq(data, []byte{'\n'}) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		var record struct {
+			Type    string         `json:"type"`
+			Payload jsontext.Value `json:"payload"`
+		}
+		if json.Unmarshal(line, &record) != nil || record.Type == "" {
+			return errors.New("invalid Codex record")
+		}
+		if first {
+			var meta struct {
+				SessionID    string         `json:"session_id"`
+				Parent       string         `json:"parent_thread_id"`
+				Fork         string         `json:"forked_from_id"`
+				ThreadSource string         `json:"thread_source"`
+				Source       jsontext.Value `json:"source"`
+			}
+			if json.Unmarshal(record.Payload, &meta) != nil || meta.SessionID != "" && meta.SessionID != page.thread || meta.Fork != "" || meta.Parent != "" || meta.ThreadSource == "subagent" || meta.Source.Kind() == '{' {
+				return errors.New("only standalone Codex sessions can be published")
+			}
+			first = false
+		} else if record.Type == "session_meta" {
+			return errors.New("multiple Codex session metadata records")
+		}
 	}
 	return nil
 }

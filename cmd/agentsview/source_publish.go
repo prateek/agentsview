@@ -13,8 +13,8 @@ import (
 func newSourcePublishCommand() *cobra.Command {
 	var destination string
 	cmd := &cobra.Command{
-		Use: "publish <id>", Short: "Publish a finished local Claude transcript to an S3 session source",
-		Long: "Upload one indexed, self-contained local Claude transcript. End the session and sync it first. " +
+		Use: "publish <id>", Short: "Publish a finished local Claude or Codex transcript to an S3 session source",
+		Long: "Upload one indexed, self-contained local Claude or Codex transcript. End the session and sync it first. " +
 			"The private bucket and its readers receive the full plaintext original. " +
 			"An existing object must be byte-identical.",
 		Example: "  agentsview source publish <id> --to s3://example-history/laptop/raw/claude",

@@ -480,12 +480,13 @@ ______________________________________________________________________
 
 ### `agentsview source publish`
 
-Publish a single finished Claude session to a private
+Publish a single finished Claude or Codex session to a private
 [S3-compatible session source](/docs/configuration/#s3-compatible-session-sources).
 End the session, run `agentsview source sync --rescan`, and use its full local ID.
 
 ```bash
 agentsview source publish "$SESSION_ID" --to s3://example-history/laptop/raw/claude --json
+agentsview source publish "$CODEX_ID" --to s3://example-history/laptop/raw/codex --json
 ```
 
 The bucket and its readers receive the **plaintext original**, including any
@@ -494,10 +495,15 @@ the documented S3 environment credentials with read and write access. Use
 HTTPS except for local loopback tests. The bucket must support conditional
 writes. Configured read roots never trigger uploads.
 
-The command checks the original against its indexed hash. Only a standalone
-`<project>/<uuid>.jsonl` under a configured local Claude root is supported.
-Sessions with companion directories, linked files or dependent sessions
-are unsupported. Stop and resync if the original changes.
+The command checks the original against its indexed hash. Stop and
+resync if the original changes. Use regular files under configured local
+roots. The following standalone formats are supported.
+
+- Claude uses `<project>/<uuid>.jsonl` with no companion directory.
+- Codex uses an uncompressed `YYYY/MM/DD/rollout-*.jsonl` with a matching
+  timestamp and thread ID. Use the full `codex:<uuid>` session ID. Paged
+  history, forks, subagents and rollouts with structured sources are
+  unsupported. The shared session index stays on the sender.
 
 The command reads the object back before reporting `created` or `unchanged`.
 JSON output includes the exact URI and SHA-256 digest of the verified bytes.

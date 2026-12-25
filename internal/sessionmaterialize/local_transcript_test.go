@@ -59,3 +59,38 @@ func TestLocalTranscriptRejectsLinks(t *testing.T) {
 	_, err = readIndexedTranscript(t.Context(), base, "linked", "")
 	require.ErrorContains(t, err, "symbolic links")
 }
+
+func TestLocalTranscriptCodex(t *testing.T) {
+	const id = "12243aae-de75-404d-8cd7-181939a2c2e7"
+	const key = "2026/04/21/rollout-2026-04-21T10-55-45-" + id + ".jsonl"
+	root := t.TempDir()
+	cfg := config.Config{AgentDirs: map[parser.AgentType][]string{parser.AgentCodex: {root}}}
+	original := filepath.Join(root, filepath.FromSlash(key))
+	require.NoError(t, os.MkdirAll(filepath.Dir(original), 0700))
+	s := db.Session{ID: "codex:" + id, Agent: "codex", Machine: "local", FilePath: &original}
+	for _, tc := range []struct {
+		name, extra string
+		ok          bool
+	}{
+		{"standalone", `,"source":"cli"`, true},
+		{"subagent", `,"source":{"subagent":{"thread_spawn":{}}}`, false},
+		{"fork", `,"forked_from_id":"another"`, false},
+		{"parent", `,"parent_thread_id":"parent"`, false},
+		{"wrong thread", `,"session_id":"different"`, false},
+		{"pages", `,"history_mode":"paginated"`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := []byte(`{"type":"session_meta","payload":{"id":"` + id + `"` + tc.extra + `}}` + "\n" + `{"type":"response_item","payload":{"type":"message","role":"user"}}` + "\n")
+			require.NoError(t, os.WriteFile(original, payload, 0600))
+			name, data, err := LocalTranscript(t.Context(), cfg, &s, fmt.Sprintf("%x", sha256.Sum256(payload)))
+			if !tc.ok {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, key, name)
+			assert.Equal(t, payload, data)
+			assert.Error(t, checkCodexPublication(t.Context(), key, append(payload, payload...)))
+		})
+	}
+}
