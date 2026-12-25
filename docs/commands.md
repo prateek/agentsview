@@ -746,6 +746,106 @@ snapshot listing reports recorded inventories and restore checks their
 contents. A later snapshot can omit a removed local source. Earlier
 snapshots and the default restore still retain the archived copy.
 
+#### Keep and evict read-only S3 copies
+
+On macOS and Linux, use a **new, private directory** on a local filesystem
+for offline reading. Keep it separate from agent homes. Each revision has
+its own plaintext tree under `DIR/<manifest-id>/data/<provider>/<root-id>/`.
+Even when storage is encrypted, protect the local disk and temporary files.
+Use `s3-restore` into a separate directory for working copies.
+
+```bash
+agentsview source raw s3-cache copies --s3-bucket example-history
+agentsview source raw s3-cache copies --s3-bucket example-history --manifest "$manifest_id"
+```
+
+The first command installs the latest source revisions. The second installs
+one historical revision or brings back an evicted copy. Existing copies stay
+in place. Installing a copy restarts its retention period. Browsing it
+does not. Only AgentsView should write to the cache.
+
+Before eviction, provision a separate storage account with only list and
+read permissions for this bucket. Set `AGENTSVIEW_S3_VERIFY_ACCESS_KEY_ID`,
+`AGENTSVIEW_S3_VERIFY_SECRET_ACCESS_KEY` and, for temporary credentials,
+`AGENTSVIEW_S3_VERIFY_SESSION_TOKEN`. AgentsView rejects a verifier ID
+equal to the current `AWS_ACCESS_KEY_ID`. Review the account permissions
+with your storage provider. For encrypted archives, set
+`AGENTSVIEW_S3_KEY_FILE` to the reader or recovery key.
+
+```bash
+agentsview source raw s3-evict copies --s3-bucket example-history --older-than 720h
+agentsview source raw s3-evict copies --s3-bucket example-history --older-than 720h --apply
+```
+
+Preview is the default. The minimum age defaults to 30 days. Limit a run
+to one revision with `--manifest` or protect specific revisions with
+`--keep <manifest-id>` once per ID. Repeat these flags on every run.
+Both preview and apply restore every eligible revision from storage in
+a private temporary directory. Allow room for the largest revision.
+AgentsView checks all files and companions against the restored bytes
+and the original local file identities before removal.
+
+Read the JSON report even on failure. A `defer` result and a nonzero exit
+mean one or more groups need attention. Unrelated verified groups can
+still be evicted. Resolve storage or key failures and repeat the command
+to finish an interrupted eviction. Inspect any `local_changed` result and
+preserve edits separately. A local receipt stays behind for each revision.
+This operation leaves the S3 archive, native transcripts and searchable
+SQLite data intact.
+
+#### Reclaim space from standalone originals on a Mac
+
+`s3-evict-native` can remove **original files** for inactive, standalone
+Claude and Codex sessions. Use it only on the original writing Mac after
+stopping the agent, all other writers and the raw watcher. Keep the writer
+checkpoint, data directory and originals on the same local APFS volume.
+Other platforms can use the managed read-only cache above.
+
+Provide the separate read-only verifier credentials described above.
+Use the original archive endpoint and bucket. Set the reader or recovery
+key for an encrypted archive. For each selected transcript, the command
+checks the writer's acknowledged head against the archive, reconstructs that
+revision in temporary storage and compares its bytes with the local file.
+Multi-file sources, shared dependencies, forks and unsupported layouts
+stay on disk. An incomplete discovery stops the operation.
+
+Start with a preview. Protect specific current revisions with repeated
+`--keep` flags. The default minimum age is 720 hours. A restored file
+starts a new retention period, even if its modification time is old.
+
+```bash
+agentsview source raw s3-evict-native --s3-bucket example-history \
+  --provider claude --provider codex --older-than 720h
+```
+
+Inspect the JSON result. For a first removal, choose one eligible
+`manifest_id`. Repeat the same age and provider selection on apply.
+
+```bash
+agentsview source raw s3-evict-native --s3-bucket example-history \
+  --provider claude --provider codex --older-than 720h \
+  --manifest "$manifest_id" --apply
+```
+
+Without `--manifest`, apply considers every eligible original in the
+selected providers. A preview is provisional. Apply checks dependencies
+again, writes a local intent, moves one file to private staging, tests
+macOS busy-file protection and checks the identity and bytes again.
+A writer can create another file at the old name. Rollback refuses to
+overwrite it. Read each result for `removed`, `kept` or `deferred`. An `unresolved`
+result requires local recovery before another apply.
+Only the selected local file is removed. The command leaves the search
+database and all remote revisions intact. Other local records and indexes
+may still contain session text.
+
+After interruption, stop all writers and run
+`agentsview source raw s3-evict-native --recover` on that Mac.
+Recovery operates locally. It puts a detached original back when its name
+is free. If the name is occupied, preserve both files and inspect
+`s3-native-eviction/original` and `intent.json` in the data directory.
+If removal already completed, use the recorded manifest ID with
+`s3-restore` in a new directory to recover the bytes.
+
 ______________________________________________________________________
 
 ### `agentsview why`

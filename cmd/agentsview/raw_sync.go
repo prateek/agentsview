@@ -72,6 +72,7 @@ func newRawSyncCommand() *cobra.Command {
 	cmd.AddCommand(newRawSyncWatchCommand())
 	cmd.AddCommand(newRawSyncBackfillCommand(), newRawS3Read(false), newRawS3Read(true))
 	cmd.AddCommand(newRawS3Keygen())
+	cmd.AddCommand(newRawS3Cache(false), newRawS3Cache(true), newRawS3EvictNative())
 	cmd.AddCommand(newRawS3PushCommand(false), newRawS3PushCommand(true))
 	cmd.AddCommand(newRawSyncStatusCommand())
 	cmd.AddCommand(newRawSyncCleanUploadsCommand())

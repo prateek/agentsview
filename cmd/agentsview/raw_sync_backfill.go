@@ -62,6 +62,9 @@ func newRawSyncBackfillCommand() *cobra.Command {
 		SilenceUsage: true,
 		Args:         cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if cmd.Flags().Changed("s3-bucket") && cfg.S3Bucket == "" {
+				return errors.New("--s3-bucket cannot be empty")
+			}
 			cfg.Format = outputFormat(cmd)
 			appCfg, err := config.LoadReadOnlyFor(config.ScopeLocal)
 			if errors.Is(err, config.ErrRawSyncHostedEnv) || errors.Is(err, config.ErrRawSyncConfig) {
