@@ -84,6 +84,7 @@ func groupCommands(root *cobra.Command) {
 		"Import usage events from the configured Cursor admin API.", "",
 		"agentsview source cursor sync-usage --since 2026-01-01")
 	source.AddCommand(cursor)
+	source.AddCommand(newSourcePublishCommand())
 	addCanonicalCommand(root, "source cursor sync-usage", newUsageCursorCommand())
 	directCLICommand(root, "project").AddCommand(newProjectIdentitiesCommand(), newProjectResolveCommand())
 

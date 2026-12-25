@@ -478,6 +478,34 @@ behavior, failure codes, and a complete GitHub Actions job.
 
 ______________________________________________________________________
 
+### `agentsview source publish`
+
+Publish a single finished Claude session to a private
+[S3-compatible session source](/docs/configuration/#s3-compatible-session-sources).
+End the session, run `agentsview source sync --rescan`, and use its full local ID.
+
+```bash
+agentsview source publish "$SESSION_ID" --to s3://example-history/laptop/raw/claude --json
+```
+
+The bucket and its readers receive the **plaintext original**, including any
+secrets in it. Use a separate machine label for each writing home and supply
+the documented S3 environment credentials with read and write access. Use
+HTTPS except for local loopback tests. The bucket must support conditional
+writes. Configured read roots never trigger uploads.
+
+The command checks the original against its indexed hash. Only a standalone
+`<project>/<uuid>.jsonl` under a configured local Claude root is supported.
+Sessions with companion directories, linked files or dependent sessions
+are unsupported. Stop and resync if the original changes.
+
+The command reads the object back before reporting `created` or `unchanged`.
+JSON output includes the exact URI and SHA-256 digest of the verified bytes.
+The first write requires an unused key. A retry verifies the existing bytes.
+A different object causes a conflict and stays in place. No local files are
+removed. On the receiver, add the destination root to the corresponding
+agent's `dirs` and run `agentsview source sync --rescan`.
+
 <a id="agentsview-raw-sync"></a>
 
 ### `agentsview source raw`

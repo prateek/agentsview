@@ -175,6 +175,10 @@ Each of these is off until you configure or run it.
   credentials from the environment. Downloaded files are parsed as untrusted
   data. See
   [S3-Compatible Session Sources](docs/configuration.md#s3-compatible-session-sources).
+- **S3 publication.** `agentsview source publish` sends one original local
+  transcript to the explicitly supplied S3 destination. Any principal that can
+  read that object can see its contents, including secrets in the session.
+  Ingestion roots remain read-only.
 - **Hosted raw sync.** `agentsview source raw backfill` and
   `agentsview source raw watch` upload original agent session files to an
   operator-managed server, authenticated with a device credential the operator
