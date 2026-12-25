@@ -512,6 +512,17 @@ A different object causes a conflict and stays in place. No local files are
 removed. On the receiver, add the destination root to the corresponding
 agent's `dirs` and run `agentsview source sync --rescan`.
 
+After continuing the same session, sync it locally and repeat the publication
+with `--append`. This option requires an existing object. AgentsView checks
+that the remote bytes end at a line boundary and exactly match the beginning
+of the local transcript. It replaces the **whole object** only if the ETag
+still matches that read. A successful replacement reports `updated`. The
+key holds only the latest transcript. Keep separate backups for history.
+
+A shorter, rewritten or divergent local file cannot replace the stored one.
+If another writer races the update or verification fails, check the current
+object before retrying. A failed verification can follow a successful write.
+
 <a id="agentsview-raw-sync"></a>
 
 ### `agentsview source raw`

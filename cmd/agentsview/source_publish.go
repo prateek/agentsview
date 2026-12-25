@@ -12,11 +12,12 @@ import (
 
 func newSourcePublishCommand() *cobra.Command {
 	var destination string
+	var allowAppend bool
 	cmd := &cobra.Command{
 		Use: "publish <id>", Short: "Publish a finished local Claude or Codex transcript to an S3 session source",
 		Long: "Upload one indexed, self-contained local Claude or Codex transcript. End the session and sync it first. " +
 			"The private bucket and its readers receive the full plaintext original. " +
-			"An existing object must be byte-identical.",
+			"An existing object must be byte-identical unless --append verifies a strict extension.",
 		Example: "  agentsview source publish <id> --to s3://example-history/laptop/raw/claude",
 		Args:    cobra.ExactArgs(1), SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -54,7 +55,7 @@ func newSourcePublishCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			result, err := parser.PublishS3Transcript(ctx, destination, parser.AgentType(session.Agent), rel, data)
+			result, err := parser.PublishS3Transcript(ctx, destination, parser.AgentType(session.Agent), rel, data, allowAppend)
 			if err != nil {
 				return err
 			}
@@ -66,6 +67,7 @@ func newSourcePublishCommand() *cobra.Command {
 		},
 	}
 	registerFormatFlags(cmd.Flags())
+	cmd.Flags().BoolVar(&allowAppend, "append", false, "Replace an existing object only with a verified extension (latest bytes only)")
 	cmd.Flags().StringVar(&destination, "to", "", "Explicit private S3 root ending in <machine>/raw/<agent> (plaintext)")
 	return cmd
 }

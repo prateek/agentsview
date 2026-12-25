@@ -28,9 +28,9 @@ type S3Publication struct {
 var publishBucket = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$`)
 var publishSegment = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 
-// PublishS3Transcript creates a single native object. Configured ingestion
-// roots never authorize a write. A repeated PUT must prove byte equality.
-func PublishS3Transcript(ctx context.Context, destination string, agent AgentType, rel string, data []byte) (S3Publication, error) {
+// PublishS3Transcript creates one native object or conditionally extends a
+// verified prefix. Configured ingestion roots never authorize a write.
+func PublishS3Transcript(ctx context.Context, destination string, agent AgentType, rel string, data []byte, allowAppend bool) (S3Publication, error) {
 	var result S3Publication
 	bucket, prefix := parseS3URI(destination)
 	if !strings.HasPrefix(destination, "s3://") || !publishBucket.MatchString(bucket) || !strings.HasSuffix(prefix, "/raw/"+string(agent)) || S3MachineFromRoot(destination, agent) == "" {
@@ -58,32 +58,78 @@ func PublishS3Transcript(ctx context.Context, destination string, agent AgentTyp
 	}
 
 	digest := sha256.Sum256(data)
-	status := "created"
-	_, err = client.PutObject(ctx, &s3.PutObjectInput{
+	input := &s3.PutObjectInput{
 		Bucket: &bucket, Key: &key, Body: bytes.NewReader(data), IfNoneMatch: new("*"),
-	}, func(o *s3.Options) {
+	}
+	status := "created"
+	if allowAppend {
+		stored, err := readPublication(ctx, client, bucket, key, len(data))
+		if err != nil {
+			return result, err
+		}
+		if stored.matches(int64(len(data)), digest) {
+			return publication(destination+"/"+rel, "unchanged", digest), nil
+		}
+		if stored.size <= 0 || stored.size >= int64(len(data)) || data[stored.size-1] != '\n' || !stored.matches(stored.size, sha256.Sum256(data[:stored.size])) {
+			return result, errors.New("local transcript must extend the complete stored bytes")
+		}
+		if !strongObjectTag.MatchString(stored.etag) {
+			return result, errors.New("S3 append requires an object ETag")
+		}
+		input.IfNoneMatch = nil
+		input.IfMatch = &stored.etag
+		status = "updated"
+	}
+	_, err = client.PutObject(ctx, input, func(o *s3.Options) {
 		// Use the same readback proof on endpoints with different checksum support.
 		o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
 	})
 	if err != nil {
 		response, ok := errors.AsType[*awshttp.ResponseError](err)
 		if !ok || response.HTTPStatusCode() != http.StatusPreconditionFailed && response.HTTPStatusCode() != http.StatusConflict {
-			return result, fmt.Errorf("create S3 transcript: %w", err)
+			return result, fmt.Errorf("publish S3 transcript: %w", err)
 		}
 		status = "unchanged"
 	}
-	stored, err := client.GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: &key})
-	if err != nil {
-		return result, fmt.Errorf("verify S3 transcript: %w", err)
-	}
-	defer stored.Body.Close()
-	h := sha256.New()
-	n, err := io.Copy(h, io.LimitReader(stored.Body, int64(len(data))+1))
+	stored, err := readPublication(ctx, client, bucket, key, len(data))
 	if err != nil {
 		return result, err
 	}
-	if n != int64(len(data)) || !bytes.Equal(h.Sum(nil), digest[:]) {
+	if !stored.matches(int64(len(data)), digest) {
 		return result, errors.New("different transcript at this key, publication unverified")
 	}
-	return S3Publication{URI: destination + "/" + rel, Status: status, SHA256: hex.EncodeToString(digest[:])}, nil
+	return publication(destination+"/"+rel, status, digest), nil
+}
+
+func publication(uri, status string, digest [32]byte) S3Publication {
+	return S3Publication{URI: uri, Status: status, SHA256: hex.EncodeToString(digest[:])}
+}
+
+var strongObjectTag = regexp.MustCompile(`^"[^"]+"$`)
+
+// The ETag is the write precondition. Verify bytes independently because
+// providers need not derive ETags from the content digest.
+type storedPublication struct {
+	etag   string
+	size   int64
+	sha256 []byte
+}
+
+func (s storedPublication) matches(size int64, digest [32]byte) bool {
+	return s.size == size && bytes.Equal(s.sha256, digest[:])
+}
+
+func readPublication(ctx context.Context, client *s3.Client, bucket, key string, limit int) (storedPublication, error) {
+	var result storedPublication
+	stored, err := client.GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: &key})
+	if err != nil {
+		return result, fmt.Errorf("read S3 transcript: %w", err)
+	}
+	defer stored.Body.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(stored.Body, int64(limit)+1))
+	if err != nil {
+		return result, err
+	}
+	return storedPublication{etag: aws.ToString(stored.ETag), size: n, sha256: h.Sum(nil)}, nil
 }
