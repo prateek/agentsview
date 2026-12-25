@@ -21,7 +21,7 @@ func historyStore(t *testing.T) (*Store, string) {
 	require.NoError(t, err)
 	id, err := rawsync.NewAuthIdentity(Prefix, "test-writer")
 	require.NoError(t, err)
-	return &Store{objects: objects, id: id}, root
+	return &Store{objects: objects, mode: objects, id: id}, root
 }
 
 func putHistoryFile(t *testing.T, s *Store, source, parent, data string) rawsync.Manifest {

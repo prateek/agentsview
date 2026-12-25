@@ -597,8 +597,9 @@ privileges, which the command checks before creating the upload spool.
 #### Push raw history to S3
 
 Use a dedicated, private bucket for one writing machine. This experimental
-archive keeps successive source revisions. The bucket holds **plaintext**
-transcripts, paths and metadata. Anyone with read access can read them.
+archive keeps successive source revisions. The default stores **plaintext**
+transcripts, paths and metadata. For a private encrypted archive, follow
+[Encrypt a new S3 archive](#encrypt-a-new-s3-archive) before uploading.
 Keep the writer's data directory and checkpoint across runs. Use a separate
 data directory when switching away from an existing hosted raw-sync setup.
 
@@ -638,6 +639,52 @@ creation prevents this writer replacing an accepted revision. Storage
 administrators, credentials with overwrite or delete rights and lifecycle
 rules can still remove history. Use separate storage retention controls.
 The native `source publish` command writes a different layout for search.
+
+#### Encrypt a new S3 archive
+
+Use a fresh bucket for each writer. Before the first upload, generate keys
+on a trusted machine, outside the session directories.
+
+```bash
+agentsview source raw s3-keygen archive-keys
+export AGENTSVIEW_S3_KEY_FILE="$PWD/archive-keys/writer.json"
+export AGENTSVIEW_S3_CHECKPOINT="$PWD/archive-keys/history.checkpoint"
+agentsview source raw backfill --s3-bucket example-encrypted --run-id initial \
+  --provider claude --provider codex --format json
+```
+
+Keep these private files separate. Store `recovery.json` offline and transfer
+`reader.json` securely to the reading machine. Both can decrypt independently.
+The writer also decrypts to verify uploads and holds the only signing key.
+Anyone with one of these files and bucket read access can recover all sources.
+
+For recovery, supply read-only credentials, a reader or recovery key and a
+trusted copy of the latest signed checkpoint from the writing machine.
+
+```bash
+export AGENTSVIEW_S3_KEY_FILE="$PWD/reader.json"
+export AGENTSVIEW_S3_CHECKPOINT="$PWD/history.checkpoint"
+agentsview source raw s3-list --s3-bucket example-encrypted
+agentsview source raw s3-restore recovered --s3-bucket example-encrypted
+```
+
+The optional checkpoint must start with an empty archive. It pins each
+source's last accepted generation outside the bucket. Keep it backed up
+separately and refresh the reader's copy after uploads. With it enabled,
+each commit checks the full catalog. A missing or invalid pin stops recovery.
+Without a current pin, a complete but older history can go undetected.
+
+The encrypted layout uses age for content and metadata and Ed25519 to sign
+each manifest with its bucket and generation slot. Opaque names hide paths
+and digests. Sizes, timing, repeated objects and revision counts remain
+visible. Local captures, restored files and listing output contain plaintext.
+
+Protect the bucket's `agentsview-raw-mode-v1` marker from replacement and
+deletion. The raw archive commands check it before writing, rejecting a
+mode or key change. Keep other clients and the plaintext `source publish`
+command out of this bucket. For a key change, create a new bucket and key
+set. Keep earlier keys available for earlier revisions. There is no automatic
+migration of plaintext copies or revocation of keys for existing ciphertext.
 
 ______________________________________________________________________
 

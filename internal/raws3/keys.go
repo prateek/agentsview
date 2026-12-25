@@ -1,0 +1,145 @@
+package raws3
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/json/v2"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+
+	"filippo.io/age"
+	"go.kenn.io/kit/safefileio"
+)
+
+const EncryptedPrefix = "agentsview-raw-encrypted-v1"
+
+type archiveKeys struct {
+	identity   *age.X25519Identity
+	recipients []age.Recipient
+	public     ed25519.PublicKey
+	signer     ed25519.PrivateKey
+	names      []byte
+}
+
+type keyFile struct {
+	Format      string   `json:"format"`
+	Identity    string   `json:"identity"`
+	Recipients  []string `json:"recipients"`
+	VerifyKey   []byte   `json:"verify_key"`
+	SigningSeed []byte   `json:"signing_seed,omitempty"`
+	Names       []byte   `json:"names"`
+}
+
+// GenerateKeys creates a single writer, a reader and an offline recovery
+// reader. Each has its own age identity. Only the writer gets a signing seed.
+// The writer also decrypts because a commit verifies every referenced object.
+func GenerateKeys(ctx context.Context, dir string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	public, signer, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return err
+	}
+	cfg := keyFile{Format: EncryptedPrefix, VerifyKey: public, Names: make([]byte, sha256.Size)}
+	rand.Read(cfg.Names)
+	files := [...]string{"writer.json", "reader.json", "recovery.json"}
+	identities := make([]string, len(files))
+	for i := range files {
+		identity, err := age.GenerateX25519Identity()
+		if err != nil {
+			return err
+		}
+		identities[i] = identity.String()
+		cfg.Recipients = append(cfg.Recipients, identity.Recipient().String())
+	}
+	if err := os.Mkdir(dir, 0700); err != nil {
+		return err
+	}
+	for i, name := range files {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		cfg.Identity = identities[i]
+		cfg.SigningSeed = nil
+		if i == 0 {
+			cfg.SigningSeed = signer.Seed()
+		}
+		data, err := json.Marshal(cfg)
+		if err != nil {
+			return err
+		}
+		f, err := safefileio.CreatePrivateFile(filepath.Join(dir, name))
+		if err != nil {
+			return err
+		}
+		_, err = f.Write(data)
+		if err = errors.Join(err, f.Sync(), f.Close()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+var errInvalidKey = errors.New("invalid raw S3 key file")
+
+func readKeys(ctx context.Context, path string) (*archiveKeys, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	f, err := safefileio.OpenCurrentUserFile(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	const maxKeyBytes = 16 << 10
+	if err := safefileio.ValidatePrivateCurrentUserFile(f); err != nil {
+		return nil, errors.New("raw S3 key file must be a private regular file (chmod 600)")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxKeyBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	var cfg keyFile
+	if len(data) > maxKeyBytes || json.Unmarshal(data, &cfg, json.RejectUnknownMembers(true)) != nil ||
+		cfg.Format != EncryptedPrefix || len(cfg.Names) != sha256.Size || len(cfg.VerifyKey) != ed25519.PublicKeySize ||
+		len(cfg.Recipients) != 3 {
+		return nil, errInvalidKey
+	}
+	identity, err := age.ParseX25519Identity(cfg.Identity)
+	if err != nil {
+		return nil, errInvalidKey
+	}
+	keys := &archiveKeys{identity: identity, public: cfg.VerifyKey, names: cfg.Names}
+	seen := make(map[string]bool)
+	for _, name := range cfg.Recipients {
+		rec, err := age.ParseX25519Recipient(name)
+		if err != nil || seen[name] || rec.String() != name {
+			return nil, errInvalidKey
+		}
+		seen[name] = true
+		keys.recipients = append(keys.recipients, rec)
+	}
+	self := identity.Recipient().String()
+	if !seen[self] || (self == cfg.Recipients[0]) != (len(cfg.SigningSeed) > 0) {
+		return nil, errInvalidKey
+	}
+	if len(cfg.SigningSeed) > 0 {
+		if len(cfg.SigningSeed) != ed25519.SeedSize {
+			return nil, errInvalidKey
+		}
+		keys.signer = ed25519.NewKeyFromSeed(cfg.SigningSeed)
+		if !bytes.Equal(keys.signer[ed25519.SeedSize:], keys.public) {
+			return nil, errInvalidKey
+		}
+	}
+	return keys, nil
+}
+
+// ReadOnly reports a reader or recovery key. Plaintext buckets rely on IAM.
+func (s *Store) ReadOnly() bool { return s.keys != nil && s.keys.signer == nil }

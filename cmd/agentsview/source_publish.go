@@ -24,6 +24,9 @@ func newSourcePublishCommand() *cobra.Command {
 			if destination == "" {
 				return errors.New("--to is required")
 			}
+			if rawS3EncryptionRequested() {
+				return errors.New("source publish uploads plaintext, use source raw backfill --s3-bucket for encrypted archives")
+			}
 			if cmd.Flags().Changed("server") || cmd.Flags().Changed("server-token-file") || cmd.Flags().Changed("pg") {
 				return errors.New("source publish requires the local archive")
 			}

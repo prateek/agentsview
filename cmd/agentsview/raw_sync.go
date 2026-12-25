@@ -71,6 +71,7 @@ func newRawSyncCommand() *cobra.Command {
 	}
 	cmd.AddCommand(newRawSyncWatchCommand())
 	cmd.AddCommand(newRawSyncBackfillCommand(), newRawS3Read(false), newRawS3Read(true))
+	cmd.AddCommand(newRawS3Keygen())
 	cmd.AddCommand(newRawSyncStatusCommand())
 	cmd.AddCommand(newRawSyncCleanUploadsCommand())
 	cmd.AddCommand(newRawSyncServerStatusCommand())
@@ -92,6 +93,9 @@ func newRawSyncWatchCommand() *cobra.Command {
 				cmd.Context(), os.Interrupt, syscall.SIGTERM,
 			)
 			defer stop()
+			if rawS3EncryptionRequested() {
+				return errors.New("hosted raw-sync watch cannot encrypt S3 archives")
+			}
 			if err := runRawSyncWatch(ctx, cfg); err != nil {
 				return fmt.Errorf("raw-sync watch: %w", err)
 			}
