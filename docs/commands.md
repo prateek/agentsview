@@ -594,6 +594,51 @@ between its startup pass and its 15-minute cleanup passes. The command prints
 PostgreSQL target must have the provisioned raw-sync schema and write
 privileges, which the command checks before creating the upload spool.
 
+#### Push raw history to S3
+
+Use a dedicated, private bucket for one writing machine. This experimental
+archive keeps successive source revisions. The bucket holds **plaintext**
+transcripts, paths and metadata. Anyone with read access can read them.
+Keep the writer's data directory and checkpoint across runs. Use a separate
+data directory when switching away from an existing hosted raw-sync setup.
+
+Set `AWS_S3_ENDPOINT` to the bare HTTPS endpoint, `AWS_REGION` to the
+provider's region and supply `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`
+and, for temporary credentials, `AWS_SESSION_TOKEN` through the environment.
+Use a store supporting conditional creates and consistent list and get
+operations. The writer needs list, read and create access. Readers need list
+and read access only.
+
+```bash
+agentsview source raw backfill --s3-bucket example-history --run-id initial \
+  --provider claude --provider codex --format json
+agentsview source raw s3-list --s3-bucket example-history
+agentsview source raw s3-restore recovered --s3-bucket example-history
+agentsview source raw s3-restore earlier --s3-bucket example-history --manifest "$manifest_id"
+```
+
+Use the same run ID to resume interrupted work and a new one to capture
+later changes. The JSON `committed` field reports remote acknowledgements
+during this invocation. An unchanged source can reuse a local checkpoint.
+For recovery, run `s3-list` on an independent machine with the reader's
+credentials. Each record has a `manifest_id` and a `latest` flag.
+The output includes sensitive source details.
+
+Restore defaults to the latest revision of each source. It checks the parent
+chain and verifies content before creating a fresh directory with files under
+`<provider>/<root-id>/`. The destination filesystem must support hard links
+and an exclusive directory rename. An existing destination, a missing parent,
+different versions of a shared file or damaged bytes stop the restore.
+The archive leaves old generations in place when local files disappear.
+Individual sources may have been captured at different times.
+
+Each generation is limited to 512 MiB. Catalog scans read up to 100,000
+commits and 128 MiB of commit data. Keep independent backups. Conditional
+creation prevents this writer replacing an accepted revision. Storage
+administrators, credentials with overwrite or delete rights and lifecycle
+rules can still remove history. Use separate storage retention controls.
+The native `source publish` command writes a different layout for search.
+
 ______________________________________________________________________
 
 ### `agentsview why`

@@ -1,0 +1,281 @@
+// Package raws3 publishes provider snapshots into an isolated S3 bucket.
+// This experimental protocol assumes trusted storage and exactly one writer.
+// The bucket contains unencrypted transcripts, original paths and metadata.
+package raws3
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net/url"
+	"regexp"
+	"sort"
+
+	"go.kenn.io/agentsview/internal/parser"
+	"go.kenn.io/agentsview/internal/rawsync"
+	"go.kenn.io/kit/objectstore"
+	"go.kenn.io/kit/objectstore/s3"
+)
+
+const (
+	Prefix = "agentsview-raw-v1"
+	// Keep this experiment on conditional single PUTs. Multipart checksum
+	// support differs between providers.
+	MaxObjectBytes  = 512 << 20
+	maxCatalogBytes = 128 << 20
+)
+
+// The archive needs conditional publication and reads. It never deletes remote data.
+type objectBackend interface {
+	objectstore.ReadStore
+	Publish(context.Context, string, io.ReadSeeker, int64, [32]byte) (objectstore.Receipt, error)
+	ListPage(context.Context, string, string, int) (objectstore.Page, error)
+}
+
+type Store struct {
+	objects objectBackend
+	id      rawsync.AuthIdentity
+}
+
+var bucketRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$`)
+
+// Open configures one writer namespace. The device name is derived from
+// the bucket so a fresh reader needs only the endpoint, bucket and credentials.
+func Open(ctx context.Context, cfg s3.Config) (*Store, error) {
+	if !bucketRE.MatchString(cfg.Bucket) {
+		return nil, errors.New("invalid S3 bucket name (use lowercase letters, digits and hyphens)")
+	}
+	u, err := url.Parse(cfg.Endpoint)
+	if err != nil || u == nil || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.ForceQuery {
+		return nil, errors.New("AWS_S3_ENDPOINT must be a bare endpoint URL")
+	}
+	if u.Scheme != "https" && !(cfg.AllowInsecureTransport && u.Scheme == "http" && (u.Hostname() == "127.0.0.1" || u.Hostname() == "::1")) {
+		return nil, errors.New("S3 requires HTTPS except for explicit loopback tests")
+	}
+	id, err := rawsync.NewAuthIdentity(Prefix, cfg.Bucket)
+	if err != nil {
+		return nil, err
+	}
+	cfg.Prefix = Prefix
+	cfg.PartBytes = MaxObjectBytes
+	cfg.ForcePathStyle = true
+	cfg.AllowReadback = true
+	client, err := s3.New(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &Store{objects: client, id: id}, nil
+}
+
+func (s *Store) CopyObject(ctx context.Context, tenant string, r rawsync.ObjectRef, dst io.Writer) (rawsync.ObjectInfo, error) {
+	var zero rawsync.ObjectInfo
+	if _, err := rawsync.NewObjectRef(r.SHA256, r.Length); err != nil {
+		return zero, err
+	}
+	if tenant != s.id.TenantID || r.Length > MaxObjectBytes {
+		return zero, errors.New("unexpected tenant or unsupported object size")
+	}
+	key := "objects/" + r.SHA256
+	m, err := s.objects.Inspect(ctx, key)
+	if err != nil {
+		return zero, err
+	}
+	if m.Size != r.Length {
+		return zero, objectstore.ErrChecksumMismatch
+	}
+	digest := sha256.New()
+	if r.Length != 0 {
+		body, err := s.objects.OpenRange(ctx, key, m.Revision, 0, r.Length)
+		if err != nil {
+			return zero, err
+		}
+		n, err := io.Copy(io.MultiWriter(dst, digest), io.LimitReader(body, r.Length+1))
+		if err = errors.Join(err, body.Close()); err != nil {
+			return zero, err
+		}
+		if n != r.Length {
+			return zero, objectstore.ErrChecksumMismatch
+		}
+	}
+	if hex.EncodeToString(digest.Sum(nil)) != r.SHA256 {
+		return zero, objectstore.ErrChecksumMismatch
+	}
+	return rawsync.ObjectInfo{Ref: r}, nil
+}
+
+func (s *Store) MissingObjects(ctx context.Context, _ parser.AgentType, refs []rawsync.ObjectRef) ([]rawsync.ObjectRef, error) {
+	var missing []rawsync.ObjectRef
+	for _, r := range refs {
+		_, err := s.CopyObject(ctx, s.id.TenantID, r, io.Discard)
+		if errors.Is(err, objectstore.ErrNotFound) {
+			missing = append(missing, r)
+		} else if err != nil {
+			return nil, err
+		}
+	}
+	return missing, nil
+}
+
+func (s *Store) UploadObject(ctx context.Context, _ parser.AgentType, r rawsync.ObjectRef, reader io.ReaderAt) error {
+	if _, err := rawsync.NewObjectRef(r.SHA256, r.Length); err != nil {
+		return err
+	}
+	if r.Length > MaxObjectBytes {
+		return errors.New("raw S3 archive requires each object to fit 512 MiB")
+	}
+	digest, err := hex.DecodeString(r.SHA256)
+	if err != nil {
+		return err
+	}
+	_, err = s.objects.Publish(ctx, "objects/"+r.SHA256, io.NewSectionReader(reader, 0, r.Length), r.Length, [32]byte(digest))
+	return err
+}
+
+// Revision is a provider source generation, not a machine-wide atomic snapshot.
+type Revision struct {
+	ID         string           `json:"manifest_id"`
+	Generation int64            `json:"generation"`
+	Latest     bool             `json:"latest"`
+	Manifest   rawsync.Manifest `json:"manifest"`
+}
+
+func sourcePrefix(m rawsync.Manifest) string {
+	return fmt.Sprintf("commits/%x/", sha256.Sum256([]byte(string(m.Provider)+"\x00"+m.ConfiguredRootID+"\x00"+m.SourceKey)))
+}
+
+func slot(m rawsync.Manifest, n int64) string { return fmt.Sprintf("%s%020d", sourcePrefix(m), n) }
+
+func (s *Store) readManifest(ctx context.Context, m objectstore.Metadata) (rawsync.CanonicalManifest, error) {
+	var zero rawsync.CanonicalManifest
+	limits := rawsync.DefaultManifestLimits()
+	if m.Size <= 65 || m.Size > int64(limits.MaxCanonicalBytes)+65 {
+		return zero, errors.New("invalid S3 commit size")
+	}
+	body, err := s.objects.OpenRange(ctx, m.Key, m.Revision, 0, m.Size)
+	if err != nil {
+		return zero, err
+	}
+	b, err := io.ReadAll(io.LimitReader(body, m.Size+1))
+	if err = errors.Join(err, body.Close()); err != nil {
+		return zero, err
+	}
+	if int64(len(b)) != m.Size || b[64] != '\n' {
+		return zero, errors.New("invalid S3 commit")
+	}
+	c, err := rawsync.ParseCanonicalManifest(s.id, string(b[:64]), b[65:], limits)
+	if err != nil {
+		return zero, err
+	}
+	return c, checkSize(c.Manifest.Entries)
+}
+
+// Catalog validates the complete per-source parent chains. Missing generations
+// and divergent histories are hard failures, never a silent best effort.
+func (s *Store) Catalog(ctx context.Context) ([]Revision, error) { return s.list(ctx, "commits/") }
+
+func (s *Store) list(ctx context.Context, prefix string) ([]Revision, error) {
+	var rows []objectstore.Metadata
+	var total int64
+	for token := ""; ; {
+		page, err := s.objects.ListPage(ctx, prefix, token, 1000)
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range page.Objects {
+			if len(rows) >= 100000 || m.Size <= 0 || m.Size > maxCatalogBytes-total {
+				return nil, errors.New("S3 archive catalog exceeds limit")
+			}
+			total += m.Size
+			rows = append(rows, m)
+		}
+		if page.NextToken == "" {
+			break
+		}
+		if page.NextToken == token || len(page.Objects) == 0 {
+			return nil, errors.New("non-advancing S3 listing")
+		}
+		token = page.NextToken
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i].Key < rows[j].Key })
+	revs := make([]Revision, 0, len(rows))
+	for _, row := range rows {
+		c, err := s.readManifest(ctx, row)
+		if err != nil {
+			return nil, err
+		}
+		rev := Revision{ID: c.ManifestID, Manifest: c.Manifest, Generation: 1, Latest: true}
+		parent := ""
+		if n := len(revs); n > 0 && sourcePrefix(revs[n-1].Manifest) == sourcePrefix(c.Manifest) {
+			prev := &revs[n-1]
+			prev.Latest = false
+			parent = prev.ID
+			rev.Generation = prev.Generation + 1
+		}
+		if slot(c.Manifest, rev.Generation) != row.Key || c.Manifest.ExpectedParentReceipt != parent {
+			return nil, errors.New("S3 source sequence or parent mismatch")
+		}
+		revs = append(revs, rev)
+	}
+	return revs, nil
+}
+
+func checkSize(entries []rawsync.Entry) error {
+	var total int64
+	for _, entry := range entries {
+		if entry.Length < 0 || entry.Length > MaxObjectBytes-total {
+			return fmt.Errorf("%w: S3 archive requires each logical source generation to fit 512 MiB", rawsync.ErrInvalid)
+		}
+		total += entry.Length
+	}
+	return nil
+}
+
+// CommitManifest writes exactly one create-only record per source and generation.
+// The record itself is the commit point. A retry recognizes the identical slot.
+func (s *Store) CommitManifest(ctx context.Context, m rawsync.Manifest) (rawsync.CommitResult, error) {
+	var zero rawsync.CommitResult
+	if m.Kind == rawsync.ManifestTombstone {
+		return zero, fmt.Errorf("%w: S3 archives cannot publish local removals", rawsync.ErrInvalid)
+	}
+	c, err := rawsync.ValidateAndCanonicalize(s.id, m, rawsync.DefaultManifestLimits())
+	if err != nil {
+		return zero, err
+	}
+	if err := checkSize(c.Manifest.Entries); err != nil {
+		return zero, err
+	}
+	for _, r := range c.Objects {
+		if _, err = s.CopyObject(ctx, s.id.TenantID, r, io.Discard); err != nil {
+			return zero, err
+		}
+	}
+	history, err := s.list(ctx, sourcePrefix(m))
+	if err != nil {
+		return zero, err
+	}
+	result := rawsync.CommitResult{ManifestID: c.ManifestID, Receipt: c.ManifestID, Generation: int64(len(history)) + 1}
+	parent := ""
+	if n := len(history); n != 0 {
+		parent = history[n-1].ID
+		if parent == c.ManifestID {
+			result.Generation--
+			return result, nil
+		}
+	}
+	if m.ExpectedParentReceipt != parent {
+		return zero, rawsync.ErrConflict
+	}
+	b := append([]byte(c.ManifestID+"\n"), c.CanonicalJSON...)
+	_, err = s.objects.Publish(ctx, slot(m, result.Generation), bytes.NewReader(b), int64(len(b)), sha256.Sum256(b))
+	if err != nil {
+		return zero, err
+	}
+	result.Created = true
+	return result, nil
+}
+
+func (s *Store) Identity() rawsync.AuthIdentity { return s.id }

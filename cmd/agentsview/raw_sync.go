@@ -61,7 +61,7 @@ func newRawSyncCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:          "raw-sync",
 		Short:        "Capture and upload provider-owned raw session sources",
-		Long:         "Capture and upload provider-owned source artifacts to the configured raw-sync server, keeping durable local progress.",
+		Long:         "Capture and upload provider-owned source artifacts to a raw-sync server or a dedicated S3 archive, keeping durable local progress.",
 		GroupID:      groupData,
 		SilenceUsage: true,
 		Args:         cobra.NoArgs,
@@ -70,7 +70,7 @@ func newRawSyncCommand() *cobra.Command {
 		},
 	}
 	cmd.AddCommand(newRawSyncWatchCommand())
-	cmd.AddCommand(newRawSyncBackfillCommand())
+	cmd.AddCommand(newRawSyncBackfillCommand(), newRawS3Read(false), newRawS3Read(true))
 	cmd.AddCommand(newRawSyncStatusCommand())
 	cmd.AddCommand(newRawSyncCleanUploadsCommand())
 	cmd.AddCommand(newRawSyncServerStatusCommand())
