@@ -72,6 +72,7 @@ func newRawSyncCommand() *cobra.Command {
 	cmd.AddCommand(newRawSyncWatchCommand())
 	cmd.AddCommand(newRawSyncBackfillCommand(), newRawS3Read(false), newRawS3Read(true))
 	cmd.AddCommand(newRawS3Keygen())
+	cmd.AddCommand(newRawS3PushCommand(false), newRawS3PushCommand(true))
 	cmd.AddCommand(newRawSyncStatusCommand())
 	cmd.AddCommand(newRawSyncCleanUploadsCommand())
 	cmd.AddCommand(newRawSyncServerStatusCommand())
@@ -127,6 +128,7 @@ func newRawSyncStatusCommand() *cobra.Command {
 }
 
 type rawSyncConnection struct {
+	archive           *rawS3Archive
 	Server            string
 	DeviceID          string
 	Credential        string
@@ -187,7 +189,11 @@ func openRawSyncRuntime(
 	conn rawSyncConnection,
 	auditLimit int,
 ) (*rawSyncRuntime, error) {
-	providers, roots, err := rawSyncProvidersAndRoots(ctx, appCfg)
+	var selected []string
+	if conn.archive != nil {
+		selected = conn.archive.providers
+	}
+	providers, roots, err := rawSyncProvidersAndRoots(ctx, appCfg, selected...)
 	if err != nil {
 		return nil, err
 	}
@@ -207,15 +213,22 @@ func openRawSyncRuntime(
 		_ = store.Close()
 		return nil, err
 	}
-	client, err := rawclient.NewClient(rawclient.Config{
-		BaseURL: conn.Server, DeviceID: conn.DeviceID, Credential: conn.Credential,
-	})
-	if err != nil {
-		_ = store.Close()
-		return nil, err
-	}
 	capturer := rawcapture.New(store)
-	auditor := rawwatch.NewAuditor(store, capturer, auditLimit)
+	var client rawupload.Transport
+	var auditor *rawwatch.Auditor
+	if conn.archive != nil {
+		client = conn.archive.store
+		auditor = rawwatch.NewArchiveAuditor(store, capturer, auditLimit)
+	} else {
+		client, err = rawclient.NewClient(rawclient.Config{
+			BaseURL: conn.Server, DeviceID: conn.DeviceID, Credential: conn.Credential,
+		})
+		if err != nil {
+			_ = store.Close()
+			return nil, err
+		}
+		auditor = rawwatch.NewAuditor(store, capturer, auditLimit)
+	}
 	worker := rawwatch.NewWorker(
 		providers,
 		capturer,
@@ -269,6 +282,10 @@ func runRawSyncWatch(ctx context.Context, watchCfg rawSyncWatchConfig) error {
 	if err := validateRawSyncWatchConfig(watchCfg, conn.Credential); err != nil {
 		return err
 	}
+	return runRawSyncWatchWithConnection(ctx, appCfg, conn, watchCfg)
+}
+
+func runRawSyncWatchWithConnection(ctx context.Context, appCfg config.Config, conn rawSyncConnection, watchCfg rawSyncWatchConfig) error {
 	archiveOnly, err := archiveModeAfterRecovery(ctx, appCfg)
 	if err != nil {
 		return err
@@ -498,6 +515,7 @@ func rawSyncWatchCallback(
 func rawSyncProvidersAndRoots(
 	ctx context.Context,
 	cfg config.Config,
+	selected ...string,
 ) ([]parser.Provider, []syncpkg.WatchRoot, error) {
 	var providers []parser.Provider
 	rootIndex := make(map[string]int)
@@ -507,6 +525,9 @@ func rawSyncProvidersAndRoots(
 			continue
 		}
 		def := factory.Definition()
+		if len(selected) > 0 && !slices.Contains(selected, string(def.Type)) {
+			continue
+		}
 		providerConfig, err := rawSyncProviderConfig(cfg, def.Type)
 		if err != nil {
 			return nil, nil, err

@@ -71,26 +71,38 @@ func openRawS3WithAccess(ctx context.Context, bucket string, insecure bool, id, 
 }
 
 func newRawS3Read(restore bool) *cobra.Command {
-	var bucket, manifest string
-	var insecure bool
+	var bucket, manifest, snapshot string
+	var insecure, snapshots bool
 	cmd := &cobra.Command{Use: "s3-list", Short: "List all committed raw S3 revisions, marking the latest per source (experimental)", Args: cobra.NoArgs, SilenceUsage: true}
 	if restore {
 		cmd.Use = "s3-restore DEST"
 		cmd.Short = "Recover verified current sources to a new directory (experimental)"
 		cmd.Args = cobra.ExactArgs(1)
 		cmd.Flags().StringVar(&manifest, "manifest", "", "Restore only this exact historical manifest")
+		cmd.Flags().StringVar(&snapshot, "snapshot", "", "Restore the exact members of one complete snapshot")
+		cmd.MarkFlagsMutuallyExclusive("manifest", "snapshot")
+	} else {
+		cmd.Flags().BoolVar(&snapshots, "snapshots", false, "List complete snapshots instead of individual revisions")
 	}
 	cmd.Flags().StringVar(&bucket, "s3-bucket", "", "Dedicated single-writer archive bucket")
 	cmd.Flags().BoolVar(&insecure, "allow-insecure-http", false, "Allow HTTP on loopback for tests")
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
+		if restore && ((cmd.Flags().Changed("manifest") && manifest == "") || (cmd.Flags().Changed("snapshot") && snapshot == "")) {
+			return errors.New("an explicit restore selection cannot be empty")
+		}
 		store, _, err := openRawS3(cmd.Context(), bucket, insecure)
 		if err != nil {
 			return err
 		}
 		var result any
-		if restore {
+		switch {
+		case restore && cmd.Flags().Changed("snapshot"):
+			result, err = store.RestoreSnapshot(cmd.Context(), args[0], snapshot)
+		case restore:
 			result, err = store.Restore(cmd.Context(), args[0], manifest)
-		} else {
+		case snapshots:
+			result, err = store.Snapshots(cmd.Context())
+		default:
 			result, err = store.Catalog(cmd.Context())
 		}
 		if err != nil {

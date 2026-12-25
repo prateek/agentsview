@@ -634,7 +634,10 @@ The archive leaves old generations in place when local files disappear.
 Individual sources may have been captured at different times.
 
 Each generation is limited to 512 MiB. Catalog scans read up to 100,000
-commits and 128 MiB of commit data. Keep independent backups. Conditional
+commits and 128 MiB of commit data. Writers refuse new records that would
+exceed either limit. The snapshot index has the same separate limits.
+To continue with a new archive, use a fresh bucket and a new writer data
+directory. Keep independent backups. Conditional
 creation prevents this writer replacing an accepted revision. Storage
 administrators, credentials with overwrite or delete rights and lifecycle
 rules can still remove history. Use separate storage retention controls.
@@ -685,6 +688,63 @@ mode or key change. Keep other clients and the plaintext `source publish`
 command out of this bucket. For a key change, create a new bucket and key
 set. Keep earlier keys available for earlier revisions. There is no automatic
 migration of plaintext copies or revocation of keys for existing ciphertext.
+
+#### Push changes automatically and recover a complete set
+
+Use the same writer credentials, key settings and data directory as the
+initial upload. The watcher runs in the foreground. A service manager such
+as launchd can keep it running in the background.
+
+```bash
+agentsview source raw s3-watch --s3-bucket example-encrypted \
+  --provider claude --provider codex
+```
+
+The watcher captures changed files for the named providers, periodically
+checks for missed changes and retries pending uploads to this destination.
+It also drains previously queued work for this destination. Removing a
+local file leaves its last archived revision available. The watcher uses
+the same debounce and audit defaults as `source raw watch`. Its
+`--audit-limit` accepts 1–512 sources per provider. Each upload commits
+one source. Stop the watcher before a backfill or a snapshot because they
+share the checkpoint lock.
+
+For a named set of revisions, run a finite capture. Use the returned
+`snapshot_id` to recover those exact versions on a reader.
+
+```bash
+agentsview source raw s3-snapshot --s3-bucket example-encrypted \
+  --provider claude --provider codex
+agentsview source raw s3-list --s3-bucket example-encrypted --snapshots
+agentsview source raw s3-restore recovered --s3-bucket example-encrypted --snapshot "$snapshot_id"
+```
+
+The default `per-source` mode requires two consecutive live scans with
+identical source revisions. It tries up to three scans and fails if they
+keep changing. A file could still change and change back between reads.
+For a common point in time on macOS, configure Claude and Codex directories
+on one already mounted, read-only APFS snapshot and pass
+`--require-apfs-snapshot` for `apfs-snapshot` consistency. Use a separate
+data directory outside the mount. Keep the mount stable throughout the run.
+The command checks the mount, selected roots and provider inputs before
+and after capture. It rejects writable trees, ordinary read-only volumes,
+symlinks inside the roots and companions on another mount. Coverage follows
+the selected providers' capture plans. Other files and volumes are outside
+the snapshot.
+
+Each run takes a fresh inventory. The writer verifies all members together
+in a private temporary restore under its data directory before publishing
+the inventory. Reserve enough disk space for the full plaintext set. An
+interrupted process can leave a temporary directory behind. An incomplete
+pass can leave individual revisions available without a complete snapshot.
+Run the command again after a failure. Use `--batch-size` to limit work
+per batch to 1–512 sources. Empty inventories are refused.
+
+Encrypted inventories are signed and encrypted. Keep snapshot IDs outside
+the bucket. The optional signed checkpoint pins source history only. The
+snapshot listing reports recorded inventories and restore checks their
+contents. A later snapshot can omit a removed local source. Earlier
+snapshots and the default restore still retain the archived copy.
 
 ______________________________________________________________________
 
