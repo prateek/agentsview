@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/parser"
@@ -106,6 +107,22 @@ func TestSelectNativeFiles(t *testing.T) {
 		}
 	}
 
+	// Raw discovery normally skips the compressed sibling. A parent
+	// referenced only by that copy still has to remain on disk.
+	childPath := filepath.Join(filepath.Dir(rollout), "rollout-2026-01-02T03-04-06-"+child+".jsonl")
+	require.NoError(t, os.WriteFile(childPath, []byte(strings.Replace(codexRecord, thread, child, 1)+"\n"), 0o600))
+	encoder, err := zstd.NewWriter(nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, encoder.Close()) })
+	metadata := []byte(`{"type":"session_meta","payload":{"id":"` + child + `","thread_source":"subagent","parent_thread_id":"` + thread + `"}}` + "\n")
+	require.NoError(t, os.WriteFile(childPath+".zst", encoder.EncodeAll(metadata, nil), 0o600))
+	withSibling, err := selectNativeFiles(ctx, cfg, names, device, revisions)
+	require.NoError(t, err)
+	require.Len(t, withSibling, 3)
+	require.Equal(t, "shared dependency", withSibling[1].Reason)
+	require.NotEmpty(t, withSibling[2].Reason)
+	require.NoError(t, os.Remove(childPath+".zst"))
+	require.NoError(t, os.Remove(childPath))
 	revisions[0].Generation++
 	got := selectBoth()
 	require.NotEmpty(t, got[0].Reason)

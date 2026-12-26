@@ -3,13 +3,14 @@ package nativeevict
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/parser"
-	"go.kenn.io/agentsview/internal/pathutil"
 	"go.kenn.io/agentsview/internal/rawcheckpoint"
 	"go.kenn.io/agentsview/internal/raws3"
 	"go.kenn.io/agentsview/internal/rawsync"
@@ -96,7 +97,7 @@ func Select(ctx context.Context, appCfg config.Config, selected []parser.Provide
 			if err != nil {
 				return nil, errors.New("native source changed during discovery")
 			}
-			lineage, err := parser.InspectNativeEviction(ctx, src.Provider, path)
+			lineage, err := inspectLineage(ctx, src.Provider, path)
 			if err != nil {
 				return nil, errors.Join(ctx.Err(), errors.New("cannot verify native session lineage"))
 			}
@@ -133,35 +134,11 @@ func Select(ctx context.Context, appCfg config.Config, selected []parser.Provide
 	return candidates, ctx.Err()
 }
 
-// A raw writer can also archive a peer's mirrored sources. Only the most
-// specific configured root establishes ownership of the actual local path.
-func nativeLocalSource(cfg config.Config, provider parser.AgentType, path string) bool {
-	machines := cfg.SourceMachines[provider]
-	if len(machines) == 0 {
-		return true
-	}
-	best, local := "", false
-	for root, machine := range machines {
-		resolved, err := pathutil.ResolveAbsolute(root)
-		if err != nil {
-			return false
-		}
-		if !parser.RawCapturePathWithin(resolved, path) || len(resolved) < len(best) {
-			continue
-		}
-		if len(resolved) > len(best) {
-			best, local = resolved, true
-		}
-		local = local && machine == cfg.LocalSessionMachine()
-	}
-	return local
-}
-
 func nativeBlocker(ctx context.Context, cfg config.Config, checkpoint *rawcheckpoint.Store, key rawcheckpoint.SourceIdentity, src parser.SourceRef, plan parser.RawCapturePlan, c Candidate) (string, error) {
 	if len(plan.Entries) != 1 || plan.Entries[0].LocalPath != c.Path || !plan.Entries[0].Appendable {
 		return "multiple files or dependencies", nil
 	}
-	if !nativeLocalSource(cfg, src.Provider, c.Path) {
+	if !cfg.OwnsNativeTranscript(src.Provider, c.Path) {
 		return "source belongs to another machine or ownership is unknown", nil
 	}
 	info, err := os.Lstat(src.DisplayPath)
@@ -185,8 +162,8 @@ func nativeBlocker(ctx context.Context, cfg config.Config, checkpoint *rawcheckp
 			return "Claude companion directory", nil
 		}
 	case parser.AgentCodex:
-		if _, err := os.Lstat(c.Path + ".zst"); !errors.Is(err, os.ErrNotExist) {
-			return "duplicate compressed rollout", nil
+		if !datedRollout(plan.ConfiguredRoot, c.Path) {
+			return "Codex rollout path differs from native timestamp", nil
 		}
 	default:
 		return "unsupported native provider", nil
@@ -209,4 +186,43 @@ func nativeBlocker(ctx context.Context, cfg config.Config, checkpoint *rawcheckp
 		return "unacknowledged or superseded capture", nil
 	}
 	return "", nil
+}
+
+// Raw discovery prefers the plain rollout while Codex compresses or resumes
+// a session. Both copies can name parents even when the plain one is partial.
+func inspectLineage(ctx context.Context, agent parser.AgentType, path string) (parser.NativeEvictionInfo, error) {
+	info, err := parser.InspectNativeEviction(ctx, agent, path)
+	if err != nil || agent != parser.AgentCodex || !strings.HasSuffix(path, ".jsonl") {
+		return info, err
+	}
+	sibling := path + ".zst"
+	st, err := os.Lstat(sibling)
+	if errors.Is(err, os.ErrNotExist) {
+		return info, nil
+	}
+	if err != nil || !st.Mode().IsRegular() {
+		return info, errors.New("cannot verify compressed sibling")
+	}
+	other, err := parser.InspectNativeEviction(ctx, agent, sibling)
+	if err != nil {
+		return info, err
+	}
+	info.Standalone = false
+	if info.RelatedIDs == nil {
+		info.RelatedIDs = other.RelatedIDs
+	} else {
+		maps.Copy(info.RelatedIDs, other.RelatedIDs)
+	}
+	return info, nil
+}
+
+// Indexing also accepts flat archives and numeric directory names. Only
+// remove originals in the canonical native date tree.
+func datedRollout(root, path string) bool {
+	rel, err := filepath.Rel(root, filepath.Dir(path))
+	if err != nil {
+		return false
+	}
+	day, err := time.Parse("2006/01/02", filepath.ToSlash(rel))
+	return err == nil && strings.HasPrefix(filepath.Base(path), "rollout-"+day.Format("2006-01-02")+"T")
 }

@@ -105,6 +105,10 @@ func TestLocalTranscriptCodex(t *testing.T) {
 			assert.Equal(t, key, name)
 			assert.Equal(t, payload, data)
 			assert.Error(t, checkCodexPublication(t.Context(), key, append(payload, payload...)))
+			require.NoError(t, os.WriteFile(original+".zst", nil, 0o600))
+			_, _, err = LocalTranscript(t.Context(), cfg, &s, fmt.Sprintf("%x", sha256.Sum256(payload)))
+			require.ErrorContains(t, err, "duplicate compressed")
+			require.NoError(t, os.Remove(original+".zst"))
 		})
 	}
 }

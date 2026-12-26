@@ -76,3 +76,12 @@ func TestNativeEvictionDependencyUnreadable(t *testing.T) {
 	_, found := CodexReplayParentID(dir)
 	require.False(t, found)
 }
+
+func TestInspectNativeTranscriptRejectsAmbiguousLineage(t *testing.T) {
+	t.Parallel()
+	const id = "11111111-1111-4111-8111-111111111111"
+	const parent = "22222222-2222-4222-8222-222222222222"
+	const line = `{"type":"session_meta","payload":{"id":"` + id + `","originator":"cli","originator":"cli","parent_thread_id":"` + parent + `"}}`
+	_, err := InspectNativeTranscript(t.Context(), AgentCodex, "rollout-2026-01-02T03-04-05-"+id+".jsonl", strings.NewReader(line+"\n"))
+	require.ErrorContains(t, err, "ambiguous")
+}

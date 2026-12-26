@@ -28,7 +28,7 @@ func LocalTranscript(ctx context.Context, cfg config.Config, session *db.Session
 		return "", nil, errors.New("a complete standalone session with a local original is required")
 	}
 	name := *session.FilePath
-	if pathMachine(cfg, agent, name) != cfg.LocalSessionMachine() {
+	if !cfg.OwnsNativeTranscript(agent, name) {
 		return "", nil, errors.New("session belongs to another machine")
 	}
 	var base, rel string
@@ -74,6 +74,9 @@ func LocalTranscript(ctx context.Context, cfg config.Config, session *db.Session
 		return "", nil, err
 	}
 	if agent == parser.AgentCodex {
+		if _, err := root.Lstat(rel + ".zst"); !errors.Is(err, os.ErrNotExist) {
+			return "", nil, errors.New("cannot publish duplicate compressed Codex rollouts")
+		}
 		if err := checkCodexPublication(ctx, key, data); err != nil {
 			return "", nil, err
 		}

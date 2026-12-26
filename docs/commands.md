@@ -510,9 +510,10 @@ roots. The following standalone formats are supported.
   native session and message IDs, and no companion directory. A branch
   in the same file prevents publishing even if you select only its parent.
 - Codex uses an uncompressed `YYYY/MM/DD/rollout-*.jsonl` with a matching
-  timestamp and thread ID. Use the full `codex:<uuid>` session ID. Paged
-  history, forks, subagents and rollouts with structured sources are
-  unsupported. The shared session index stays on the sender.
+  timestamp and thread ID and no compressed sibling. Use the full
+  `codex:<uuid>` session ID. Paged history, forks, subagents and rollouts
+  with structured sources are unsupported. The shared session index stays
+  on the sender.
 
 The command reads the object back before reporting `created` or `unchanged`.
 JSON output includes the exact URI and SHA-256 digest of the verified bytes.
@@ -613,8 +614,8 @@ Keep the writer's data directory and checkpoint across runs. Use a separate
 data directory when switching away from an existing hosted raw-sync setup.
 
 Set `AWS_S3_ENDPOINT` to a trusted, direct HTTPS endpoint without redirects,
-`AWS_REGION` to the
-provider's region and supply `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`
+`AWS_REGION` to the provider's region and supply `AWS_ACCESS_KEY_ID`,
+`AWS_SECRET_ACCESS_KEY`
 and, for temporary credentials, `AWS_SESSION_TOKEN` through the environment.
 Use a store supporting conditional creates and consistent list and get
 operations. The writer needs list, read and create access. Readers need list
@@ -824,6 +825,7 @@ Peer-owned sources, incomplete identities, multi-file sessions, shared
 dependencies, branches and unsupported layouts stay on disk. Claude
 requires a matching session UUID and a single chain of native message IDs.
 Codex requires a single dated rollout with matching session metadata.
+A compressed sibling can still pin the parent of a session.
 An incomplete discovery stops the operation.
 
 Start with a preview. Protect specific current revisions with repeated

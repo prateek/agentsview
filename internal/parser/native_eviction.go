@@ -86,6 +86,11 @@ func InspectNativeTranscript(ctx context.Context, agent AgentType, path string, 
 			break
 		}
 		if !jsontext.Value(line).IsValid() {
+			// The indexer accepts duplicate keys. A different interpretation
+			// of the same JSON could hide a dependency on another file.
+			if gjson.ValidBytes(line) {
+				return n, errors.New("ambiguous native session metadata")
+			}
 			n.Standalone = false
 			continue
 		}
