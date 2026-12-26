@@ -33,6 +33,7 @@ type AuditResult struct {
 // Auditor rotates capture work and repairs sources missed by watcher events.
 type Auditor struct {
 	runID         string
+	keepMissing   bool
 	store         *rawcheckpoint.Store
 	capturer      *rawcapture.Capturer
 	maxWork       int
@@ -56,6 +57,14 @@ func NewAuditor(
 		nextKnownRoot: make(map[parser.AgentType]int),
 		knownAfter:    make(map[string]string),
 	}
+}
+
+// NewArchiveAuditor captures changes without reconciling local absences.
+// Removing an original from this machine must leave the archive head intact.
+func NewArchiveAuditor(store *rawcheckpoint.Store, capturer *rawcapture.Capturer, maxWork int) *Auditor {
+	auditor := NewAuditor(store, capturer, maxWork)
+	auditor.keepMissing = true
+	return auditor
 }
 
 // AuditProvider reconciles at most maxWork source captures or tombstones.
@@ -288,6 +297,12 @@ func (a *Auditor) discoveryScan(
 		}
 		a.scans[providerType] = scan
 		return a.prepareBackfillScan(ctx, provider, scan, traversalRemaining), nil
+	}
+	if a.keepMissing {
+		scan := &auditDiscoveryScan{}
+		a.scans[providerType] = scan
+		a.startDiscoveryScan(ctx, provider, scan)
+		return scan, nil
 	}
 	watchPlan, err := provider.WatchPlan(ctx)
 	if err != nil {
@@ -577,7 +592,7 @@ func (a *Auditor) auditProviderFull(
 	var absent []rawcheckpoint.SourceIdentity
 	reconciledRootIDs := make(map[string]struct{}, len(watchPlan.Roots))
 	degradedRootIDs := make(map[string]struct{})
-	if discovery.Complete {
+	if discovery.Complete && !a.keepMissing {
 		for _, watchRoot := range watchPlan.Roots {
 			if watchRoot.Optional {
 				if _, err := os.Stat(watchRoot.Path); errors.Is(err, os.ErrNotExist) {

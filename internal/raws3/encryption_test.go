@@ -122,7 +122,7 @@ func TestEncryptedHistoryTampering(t *testing.T) {
 		wire, err := os.ReadFile(path)
 		require.NoError(t, err)
 		wire[len(wire)-1] ^= 1
-		require.NoError(t, os.WriteFile(path, wire, 0600))
+		require.NoError(t, os.WriteFile(path, wire, 0o600))
 		dest := filepath.Join(t.TempDir(), "restore")
 		_, err = recovery.Restore(ctx, dest, "")
 		require.Error(t, err)
@@ -143,12 +143,12 @@ func TestPrivateArchiveKeyFiles(t *testing.T) {
 	cfg.SigningSeed[0] ^= 1
 	changed, err := json.Marshal(cfg)
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(path, changed, 0600))
+	require.NoError(t, os.WriteFile(path, changed, 0o600))
 	_, err = readKeys(ctx, path)
 	require.ErrorIs(t, err, errInvalidKey)
 	if runtime.GOOS != "windows" {
-		require.NoError(t, os.WriteFile(path, raw, 0600))
-		require.NoError(t, os.Chmod(path, 0644))
+		require.NoError(t, os.WriteFile(path, raw, 0o600))
+		require.NoError(t, os.Chmod(path, 0o644))
 		_, err = readKeys(ctx, path)
 		require.ErrorContains(t, err, "private regular file")
 	}

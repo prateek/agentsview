@@ -32,9 +32,9 @@ func TestRejectUnsafeEndpoint(t *testing.T) {
 func TestCommitSizeMatchesMaterializationLimit(t *testing.T) {
 	t.Parallel()
 	entries := []rawsync.Entry{{Length: MaxObjectBytes - 1}, {Length: 1}}
-	require.NoError(t, checkSize(entries))
+	require.NoError(t, CheckSourceSize(entries))
 	entries[1].Length++
-	require.ErrorIs(t, checkSize(entries), rawsync.ErrInvalid)
+	require.ErrorIs(t, CheckSourceSize(entries), rawsync.ErrInvalid)
 }
 
 func TestCommitSlotsSeparateSources(t *testing.T) {

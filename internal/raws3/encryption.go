@@ -156,9 +156,13 @@ func (s *Store) readMetadata(ctx context.Context, m objectstore.Metadata, maxByt
 	return data, nil
 }
 
-func (s *Store) writeMetadata(ctx context.Context, key string, data []byte) error {
+func (s *Store) writeMetadata(ctx context.Context, key string, data []byte, size *catalogSize) error {
 	wire, err := s.sealMetadata(key, data)
 	if err != nil {
+		return err
+	}
+	// Count the actual encoded record, including age and signature overhead.
+	if err := size.add(int64(len(wire))); err != nil {
 		return err
 	}
 	_, err = s.objects.Publish(ctx, key, bytes.NewReader(wire), int64(len(wire)), sha256.Sum256(wire))

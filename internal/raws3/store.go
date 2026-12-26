@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"regexp"
 	"sort"
+	"strings"
 	"sync"
 
 	"go.kenn.io/agentsview/internal/parser"
@@ -27,6 +28,7 @@ const (
 	// support differs between providers.
 	MaxObjectBytes  = 512 << 20
 	maxCatalogBytes = 128 << 20
+	maxCatalogRows  = 100000
 )
 
 // The archive needs conditional publication and reads. It never deletes remote data.
@@ -42,6 +44,7 @@ type Store struct {
 	keys       *archiveKeys
 	checkpoint string
 	commitMu   sync.Mutex
+	commits    *catalogSize // protected by commitMu, invalidated on uncertain writes
 	id         rawsync.AuthIdentity
 }
 
@@ -62,7 +65,9 @@ func OpenWithKey(ctx context.Context, cfg s3.Config, keyPath, checkpointPath str
 	if err != nil || u == nil || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.ForceQuery {
 		return nil, errors.New("AWS_S3_ENDPOINT must be a bare endpoint URL")
 	}
-	if u.Scheme != "https" && !(cfg.AllowInsecureTransport && u.Scheme == "http" && (u.Hostname() == "127.0.0.1" || u.Hostname() == "::1")) {
+	loopback := u.Hostname() == "127.0.0.1" || u.Hostname() == "::1"
+	allowHTTP := cfg.AllowInsecureTransport && u.Scheme == "http" && loopback
+	if u.Scheme != "https" && !allowHTTP {
 		return nil, errors.New("S3 requires HTTPS except for explicit loopback tests")
 	}
 	cfg.Prefix = Prefix
@@ -203,56 +208,91 @@ func (s *Store) readManifest(ctx context.Context, m objectstore.Metadata) (rawsy
 	if err != nil {
 		return zero, err
 	}
-	return c, checkSize(c.Manifest.Entries)
+	return c, CheckSourceSize(c.Manifest.Entries)
 }
 
 // Catalog validates the complete per-source parent chains. Missing generations
 // and divergent histories are hard failures, never a silent best effort.
 func (s *Store) Catalog(ctx context.Context) ([]Revision, error) {
-	history, err := s.list(ctx, "commits/")
-	if err != nil {
-		return nil, err
-	}
-	if err := s.checkCheckpoint(ctx, history); err != nil {
-		return nil, err
-	}
-	return history, nil
+	return s.history(ctx, "")
 }
 
-func (s *Store) listRows(ctx context.Context, prefix string) ([]objectstore.Metadata, error) {
-	var rows []objectstore.Metadata
-	var total int64
+type catalogSize struct {
+	count int
+	bytes int64
+}
+
+func (size *catalogSize) add(n int64) error {
+	if size.count >= maxCatalogRows || n <= 0 || n > maxCatalogBytes-size.bytes {
+		return errors.New("S3 archive catalog exceeds limit")
+	}
+	size.count++
+	size.bytes += n
+	return nil
+}
+
+type catalogRows struct {
+	entries []objectstore.Metadata
+	size    catalogSize
+}
+
+func (s *Store) listRows(ctx context.Context, prefix string) (catalogRows, error) {
+	var rows catalogRows
 	for token := ""; ; {
 		page, err := s.objects.ListPage(ctx, prefix, token, 1000)
 		if err != nil {
-			return nil, err
+			return catalogRows{}, err
 		}
 		for _, m := range page.Objects {
-			if len(rows) >= 100000 || m.Size <= 0 || m.Size > maxCatalogBytes-total {
-				return nil, errors.New("S3 archive catalog exceeds limit")
+			if err := rows.size.add(m.Size); err != nil {
+				return catalogRows{}, err
 			}
-			total += m.Size
-			rows = append(rows, m)
+			rows.entries = append(rows.entries, m)
 		}
 		if page.NextToken == "" {
 			break
 		}
 		if page.NextToken == token || len(page.Objects) == 0 {
-			return nil, errors.New("non-advancing S3 listing")
+			return catalogRows{}, errors.New("non-advancing S3 listing")
 		}
 		token = page.NextToken
 	}
-	sort.Slice(rows, func(i, j int) bool { return rows[i].Key < rows[j].Key })
+	sort.Slice(rows.entries, func(i, j int) bool { return rows.entries[i].Key < rows.entries[j].Key })
 	return rows, nil
 }
 
-func (s *Store) list(ctx context.Context, prefix string) ([]Revision, error) {
+// A single writer measures all commit metadata once before its first
+// publication. Later commits need only their source's chain unless the
+// checkpoint requires verification of every source. Readers pass no source.
+func (s *Store) history(ctx context.Context, source string) ([]Revision, error) {
+	prefix := "commits/"
+	if source != "" && s.checkpoint == "" && s.commits != nil {
+		prefix = source
+	}
 	rows, err := s.listRows(ctx, prefix)
 	if err != nil {
 		return nil, err
 	}
-	revs := make([]Revision, 0, len(rows))
-	for _, row := range rows {
+	if source != "" && prefix == "commits/" {
+		size := rows.size
+		s.commits = &size
+	}
+	revs, err := s.decodeHistory(ctx, rows, source)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.checkCheckpoint(ctx, revs); err != nil {
+		return nil, err
+	}
+	return revs, nil
+}
+
+func (s *Store) decodeHistory(ctx context.Context, rows catalogRows, source string) ([]Revision, error) {
+	revs := make([]Revision, 0)
+	for _, row := range rows.entries {
+		if s.checkpoint == "" && !strings.HasPrefix(row.Key, source) {
+			continue
+		}
 		c, err := s.readManifest(ctx, row)
 		if err != nil {
 			return nil, err
@@ -273,7 +313,9 @@ func (s *Store) list(ctx context.Context, prefix string) ([]Revision, error) {
 	return revs, nil
 }
 
-func checkSize(entries []rawsync.Entry) error {
+// CheckSourceSize bounds the complete restored source, including companions
+// and reused prefixes, even when only a small suffix needs uploading.
+func CheckSourceSize(entries []rawsync.Entry) error {
 	var total int64
 	for _, entry := range entries {
 		if entry.Length < 0 || entry.Length > MaxObjectBytes-total {
@@ -295,7 +337,7 @@ func (s *Store) CommitManifest(ctx context.Context, m rawsync.Manifest) (rawsync
 	if err != nil {
 		return zero, err
 	}
-	if err := checkSize(c.Manifest.Entries); err != nil {
+	if err := CheckSourceSize(c.Manifest.Entries); err != nil {
 		return zero, err
 	}
 	if err := s.checkMode(ctx, true); err != nil {
@@ -306,16 +348,11 @@ func (s *Store) CommitManifest(ctx context.Context, m rawsync.Manifest) (rawsync
 			return zero, err
 		}
 	}
-	// A checkpoint covers every source. Serialize its read, commit and
-	// replacement across uploader workers in this single-writer process.
-	var history []Revision
-	if s.checkpoint != "" {
-		s.commitMu.Lock()
-		defer s.commitMu.Unlock()
-		history, err = s.Catalog(ctx)
-	} else {
-		history, err = s.list(ctx, s.commitPrefix(m))
-	}
+	// Workers share one catalog budget. Serialize the check and publication
+	// even when no checkpoint file was requested.
+	s.commitMu.Lock()
+	defer s.commitMu.Unlock()
+	history, err := s.history(ctx, s.commitPrefix(m))
 	if err != nil {
 		return zero, err
 	}
@@ -342,7 +379,8 @@ func (s *Store) CommitManifest(ctx context.Context, m rawsync.Manifest) (rawsync
 		return zero, rawsync.ErrConflict
 	}
 	data := append([]byte(c.ManifestID+"\n"), c.CanonicalJSON...)
-	if err := s.writeMetadata(ctx, s.commitKey(m, result.Generation), data); err != nil {
+	if err := s.writeMetadata(ctx, s.commitKey(m, result.Generation), data, s.commits); err != nil {
+		s.commits = nil
 		return zero, err
 	}
 	history = append(history, Revision{ID: c.ManifestID, Generation: result.Generation, Latest: true, Manifest: c.Manifest})
