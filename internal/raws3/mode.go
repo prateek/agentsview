@@ -8,13 +8,14 @@ import (
 	"fmt"
 	"io"
 
+	"go.kenn.io/agentsview/internal/s3layout"
 	"go.kenn.io/kit/objectstore"
 )
 
-// The two layouts share one create-only marker at the bucket root. Readers
+// Native publication and both archive layouts share one create-only marker at the bucket root. Readers
 // check it without writing. Competing first writers must agree on its bytes
 // before either can publish even a single payload.
-const modeKey = "agentsview-raw-mode-v1"
+const modeKey = s3layout.ModeKey
 
 var errArchiveMode = errors.New("S3 archive mode or writer mismatch: check the bucket and AGENTSVIEW_S3_KEY_FILE")
 

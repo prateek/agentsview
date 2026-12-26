@@ -33,6 +33,27 @@ func acquireStoreLocks(
 		checkpointTarget + ".rawcheckpoint.lock",
 		filepath.Join(spoolTarget, ".rawcheckpoint.lock"),
 	}
+	return acquireLocks(paths)
+}
+
+// LockForRecovery excludes a concurrent writer or remover even when the
+// checkpoint database or its spool is gone. Recovery needs only the journal.
+func LockForRecovery(ctx context.Context, path string) (func() error, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	target, err := canonicalLockTarget(path)
+	if err != nil {
+		return nil, err
+	}
+	locks, err := acquireLocks([]string{target + ".rawcheckpoint.lock"})
+	if err != nil {
+		return nil, err
+	}
+	return func() error { return releaseStoreLocks(locks) }, nil
+}
+
+func acquireLocks(paths []string) ([]*flock.Flock, error) {
 	slices.Sort(paths)
 	paths = slices.Compact(paths)
 	locks := make([]*flock.Flock, 0, len(paths))

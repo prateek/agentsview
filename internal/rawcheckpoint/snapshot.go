@@ -13,7 +13,7 @@ func (s *Store) CompletedBackfillManifests(ctx context.Context, runID string) ([
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	var total int64
 	err = tx.QueryRowContext(ctx, `SELECT watermark FROM backfill_runs
         WHERE run_id=? AND discovery='sealed' AND complete=1 AND error_class=''

@@ -57,3 +57,23 @@ func ensureDestinationConn(ctx context.Context, conn *sql.Conn, destination stri
 	_, err := conn.ExecContext(ctx, `UPDATE outbox_config SET destination=? WHERE id=1`, destination)
 	return err
 }
+
+// CheckDestination verifies the existing binding without claiming a new one.
+// A local retention request must never enroll the writer against another store.
+func (s *Store) CheckDestination(ctx context.Context, destination string) error {
+	destination, err := normalizeDestination(destination)
+	if err != nil {
+		return err
+	}
+	var stored string
+	if err := s.db.QueryRowContext(ctx, `SELECT destination FROM outbox_config WHERE id=1`).Scan(&stored); err != nil {
+		return err
+	}
+	if stored == "" {
+		return ErrDestinationUnknown
+	}
+	if destination != stored {
+		return ErrDestinationMismatch
+	}
+	return nil
+}

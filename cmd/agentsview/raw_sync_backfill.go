@@ -18,7 +18,6 @@ import (
 	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/db"
 	"go.kenn.io/agentsview/internal/parser"
-	"go.kenn.io/agentsview/internal/rawcapture"
 	"go.kenn.io/agentsview/internal/rawcheckpoint"
 	"go.kenn.io/agentsview/internal/rawclient"
 	"go.kenn.io/agentsview/internal/rawupload"
@@ -62,6 +61,9 @@ func newRawSyncBackfillCommand() *cobra.Command {
 		SilenceUsage: true,
 		Args:         cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if cmd.Flags().Changed("s3-bucket") && cfg.S3Bucket == "" {
+				return errors.New("--s3-bucket cannot be empty")
+			}
 			cfg.Format = outputFormat(cmd)
 			appCfg, err := config.LoadReadOnlyFor(config.ScopeLocal)
 			if errors.Is(err, config.ErrRawSyncHostedEnv) || errors.Is(err, config.ErrRawSyncConfig) {
@@ -335,8 +337,9 @@ func runRawSyncBackfillAttempt(
 	providers []parser.Provider,
 	transport rawupload.Transport,
 ) error {
+	capturer, uploader := newRawSyncPipeline(store, transport, cfg.DeviceID, cfg.s3Transport != nil)
 	progress, runErr := rawwatch.RunBackfill(
-		ctx, store, rawcapture.New(store), rawupload.New(store, transport, cfg.DeviceID),
+		ctx, store, capturer, uploader,
 		rawwatch.BackfillOptions{Spec: spec, Providers: providers, BatchSize: cfg.BatchSize},
 	)
 	progress, runErr = recoverRawSyncBackfillProgress(ctx, store, spec, progress, runErr)

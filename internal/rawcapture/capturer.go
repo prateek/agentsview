@@ -34,7 +34,7 @@ const (
 	StatusCaptured  Status = "captured"
 	StatusUnchanged Status = "unchanged"
 	StatusDegraded  Status = "degraded"
-	// StatusRejected means the manifest was too large or the SQLite source was damaged.
+	// StatusRejected means the source or manifest was too large, or SQLite was damaged.
 	StatusRejected Status = "rejected"
 )
 
@@ -85,6 +85,9 @@ const (
 
 // Capturer turns one provider source into a stable durable generation.
 type Capturer struct {
+	// MaxSourceBytes limits the total restored bytes per generation, including
+	// reused prefixes and companion files. Zero imposes no aggregate limit.
+	MaxSourceBytes int64
 	store          *rawcheckpoint.Store
 	files          fileOperations
 	manifestLimits rawsync.ManifestLimits
@@ -257,6 +260,9 @@ func (c *Capturer) capture(ctx context.Context, provider parser.Provider, source
 			}
 		}
 		companionBytes := originalBytes - databaseEntry.info.Size()
+		if c.MaxSourceBytes > 0 && snapshotBytes > c.MaxSourceBytes-companionBytes {
+			return c.rejectOversizedSource(identity), nil
+		}
 		reservationBytes := sqliteArchiveReservationBytes(snapshotBytes, companionBytes, len(sourceObserved))
 		reservation, err = c.store.ReserveSourceCapture(ctx, identity, reservationBytes)
 		if errors.Is(err, rawcheckpoint.ErrOutboxFull) {
@@ -326,6 +332,9 @@ func (c *Capturer) capture(ctx context.Context, provider parser.Provider, source
 		if err := c.store.RecordSourceObservation(ctx, identity); err != nil {
 			return Result{}, err
 		}
+	}
+	if c.MaxSourceBytes > 0 && sourceBytes > c.MaxSourceBytes {
+		return c.rejectOversizedSource(identity), nil
 	}
 	base, hasBase, err := c.store.CaptureBase(ctx, identity)
 	if err != nil {
@@ -834,10 +843,6 @@ func (c *Capturer) validateForUpload(
 	}, c.manifestLimits)
 }
 
-// rejectOversizedManifest turns the shared validator's canonical manifest
-// byte-limit failure into a rejected result so one source cannot stop its
-// siblings. The deferred cleanup in capture still runs, and a cleanup failure
-// replaces the result with its error. Every other error stays fatal.
 func sqliteCaptureError(identity rawcheckpoint.SourceIdentity, err error) (Result, error) {
 	if !sqliteSourceDamaged(err) {
 		return Result{}, err
@@ -846,6 +851,16 @@ func sqliteCaptureError(identity rawcheckpoint.SourceIdentity, err error) (Resul
 	return Result{Status: StatusRejected, Source: identity}, nil
 }
 
+func (c *Capturer) rejectOversizedSource(identity rawcheckpoint.SourceIdentity) Result {
+	log.Printf("raw capture rejected %s source: total file size exceeds the destination limit of %d bytes",
+		identity.Provider, c.MaxSourceBytes)
+	return Result{Status: StatusRejected, Source: identity}
+}
+
+// rejectOversizedManifest turns the shared validator's canonical manifest
+// byte-limit failure into a rejected result so one source cannot stop its
+// siblings. The deferred cleanup in capture still runs, and a cleanup failure
+// replaces the result with its error. Every other error stays fatal.
 func rejectOversizedManifest(
 	identity rawcheckpoint.SourceIdentity,
 	err error,

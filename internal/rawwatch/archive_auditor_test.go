@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -17,13 +18,13 @@ import (
 func TestArchiveAuditorKeepsMissingSources(t *testing.T) {
 	t.Parallel()
 	for _, count := range []int{3, 257} {
-		t.Run(fmt.Sprint(count), func(t *testing.T) {
+		t.Run(strconv.Itoa(count), func(t *testing.T) {
 			t.Parallel()
 			ctx := t.Context()
 			root := t.TempDir()
 			for i := range count {
 				name := fmt.Sprintf("%03d.jsonl", i)
-				require.NoError(t, os.WriteFile(filepath.Join(root, name), []byte(name), 0600))
+				require.NoError(t, os.WriteFile(filepath.Join(root, name), []byte(name), 0o600))
 			}
 			store, err := rawcheckpoint.Open(ctx, filepath.Join(t.TempDir(), "checkpoint.db"))
 			require.NoError(t, err)

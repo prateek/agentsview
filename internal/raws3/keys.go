@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -19,7 +20,7 @@ import (
 const EncryptedPrefix = "agentsview-raw-encrypted-v1"
 
 type archiveKeys struct {
-	identity   *age.X25519Identity
+	identity   age.Identity
 	recipients []age.Recipient
 	public     ed25519.PublicKey
 	signer     ed25519.PrivateKey
@@ -51,14 +52,14 @@ func GenerateKeys(ctx context.Context, dir string) error {
 	files := [...]string{"writer.json", "reader.json", "recovery.json"}
 	identities := make([]string, len(files))
 	for i := range files {
-		identity, err := age.GenerateX25519Identity()
+		identity, err := age.GenerateHybridIdentity()
 		if err != nil {
 			return err
 		}
 		identities[i] = identity.String()
 		cfg.Recipients = append(cfg.Recipients, identity.Recipient().String())
 	}
-	if err := os.Mkdir(dir, 0700); err != nil {
+	if err := os.Mkdir(dir, 0o700); err != nil {
 		return err
 	}
 	for i, name := range files {
@@ -111,23 +112,25 @@ func readKeys(ctx context.Context, path string) (*archiveKeys, error) {
 		len(cfg.Recipients) != 3 {
 		return nil, errInvalidKey
 	}
-	identity, err := age.ParseX25519Identity(cfg.Identity)
-	if err != nil {
-		return nil, errInvalidKey
-	}
-	keys := &archiveKeys{identity: identity, public: cfg.VerifyKey, names: cfg.Names}
-	seen := make(map[string]bool)
-	for _, name := range cfg.Recipients {
-		rec, err := age.ParseX25519Recipient(name)
-		if err != nil || seen[name] || rec.String() != name {
+	keys := &archiveKeys{public: cfg.VerifyKey, names: cfg.Names}
+	if id, err := age.ParseHybridIdentity(cfg.Identity); err == nil && id.String() == cfg.Identity {
+		keys.identity = id
+		keys.recipients, err = parseRecipients(cfg, id.Recipient().String(), age.ParseHybridRecipient)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		// Existing archives bind the exact recipient set in the bucket marker.
+		// Keep legacy writers and readers usable without mixing key types.
+		id, err := age.ParseX25519Identity(cfg.Identity)
+		if err != nil || id.String() != cfg.Identity {
 			return nil, errInvalidKey
 		}
-		seen[name] = true
-		keys.recipients = append(keys.recipients, rec)
-	}
-	self := identity.Recipient().String()
-	if !seen[self] || (self == cfg.Recipients[0]) != (len(cfg.SigningSeed) > 0) {
-		return nil, errInvalidKey
+		keys.identity = id
+		keys.recipients, err = parseRecipients(cfg, id.Recipient().String(), age.ParseX25519Recipient) //nolint:staticcheck // SA1019: legacy X25519 archives only.
+		if err != nil {
+			return nil, err
+		}
 	}
 	if len(cfg.SigningSeed) > 0 {
 		if len(cfg.SigningSeed) != ed25519.SeedSize {
@@ -139,6 +142,28 @@ func readKeys(ctx context.Context, path string) (*archiveKeys, error) {
 		}
 	}
 	return keys, nil
+}
+
+type archiveRecipient interface {
+	age.Recipient
+	fmt.Stringer
+}
+
+func parseRecipients[R archiveRecipient](cfg keyFile, self string, parse func(string) (R, error)) ([]age.Recipient, error) {
+	seen := make(map[string]bool)
+	recipients := make([]age.Recipient, 0, len(cfg.Recipients))
+	for _, name := range cfg.Recipients {
+		rec, err := parse(name)
+		if err != nil || seen[name] || rec.String() != name {
+			return nil, errInvalidKey
+		}
+		seen[name] = true
+		recipients = append(recipients, rec)
+	}
+	if !seen[self] || (self == cfg.Recipients[0]) != (len(cfg.SigningSeed) > 0) {
+		return nil, errInvalidKey
+	}
+	return recipients, nil
 }
 
 // ReadOnly reports a reader or recovery key. Plaintext buckets rely on IAM.

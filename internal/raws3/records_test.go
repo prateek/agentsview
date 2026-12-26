@@ -31,7 +31,7 @@ func TestProtectedSnapshotRecords(t *testing.T) {
 	wire, err := os.ReadFile(filepath.Join(root, first))
 	require.NoError(t, err)
 	require.NotContains(t, string(wire), string(data))
-	require.NoError(t, os.WriteFile(filepath.Join(root, other), wire, 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(root, other), wire, 0o600))
 	_, err = recovery.readSnapshotRecord(ctx, other)
 	require.ErrorContains(t, err, "writer signature")
 }
@@ -50,7 +50,7 @@ func TestPlainSnapshotRejectsDamagedInventory(t *testing.T) {
 	damaged, err := os.ReadFile(path)
 	require.NoError(t, err)
 	damaged[len(damaged)-1] ^= 1
-	require.NoError(t, os.WriteFile(path, damaged, 0600))
+	require.NoError(t, os.WriteFile(path, damaged, 0o600))
 	_, err = store.readSnapshotRecord(ctx, key)
 	require.ErrorContains(t, err, "damaged")
 }
