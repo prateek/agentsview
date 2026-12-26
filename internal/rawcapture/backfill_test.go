@@ -75,3 +75,53 @@ func TestBackfillUnchangedBindsPendingAndAcknowledgedBase(t *testing.T) {
 		})
 	}
 }
+
+func TestSourceLimitRejectsCompanionsBeforeQueueAndAllowsShrink(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store, _ := openCapturerTestStore(t, 1<<20)
+	require.NoError(t, store.SetDevice(ctx, "device-a"))
+	provider, source, path := captureFileProvider(t, "one\n")
+	companion := path + ".sidecar"
+	require.NoError(t, os.WriteFile(companion, []byte("four"), 0o600))
+	provider.plan.Entries = append(provider.plan.Entries, parser.RawCaptureEntry{
+		Path: "project/session.jsonl.sidecar", LocalPath: companion,
+	})
+	root, err := store.ResolveConfiguredRoot(ctx, parser.AgentClaude, provider.plan.ConfiguredRoot)
+	require.NoError(t, err)
+	_, err = store.BeginBackfill(ctx, rawcheckpoint.BackfillRunSpec{
+		RunID: "run-a", DeviceID: "device-a", Destination: "https://ingest.example",
+		Providers: []parser.AgentType{parser.AgentClaude},
+		Roots:     []rawcheckpoint.BackfillSelection{{Provider: parser.AgentClaude, ConfiguredRootID: root.ID}},
+	})
+	require.NoError(t, err)
+
+	c := New(store)
+	c.MaxSourceBytes = 7
+	watch, err := c.Capture(ctx, provider, source)
+	require.NoError(t, err)
+	require.Equal(t, StatusRejected, watch.Status)
+	result, err := c.CaptureForBackfill(ctx, provider, source, "run-a")
+	require.NoError(t, err)
+	require.Equal(t, StatusRejected, result.Status)
+	_, bound, err := store.BackfillSource(ctx, "run-a", result.Source)
+	require.NoError(t, err)
+	require.False(t, bound)
+	_, queued, err := store.NextGeneration(ctx)
+	require.NoError(t, err)
+	require.False(t, queued)
+	usage, err := store.OutboxUsage(ctx)
+	require.NoError(t, err)
+	require.Zero(t, usage.UsedBytes)
+	require.Zero(t, usage.ReservedBytes)
+
+	require.NoError(t, os.WriteFile(companion, []byte("now"), 0o600))
+	result, err = c.CaptureForBackfill(ctx, provider, source, "run-a")
+	require.NoError(t, err)
+	require.Equal(t, StatusCaptured, result.Status)
+	generation, queued, err := store.NextGeneration(ctx)
+	require.NoError(t, err)
+	require.True(t, queued)
+	require.Equal(t, result.CaptureID, generation.CaptureID)
+	require.Len(t, generation.Entries, 2)
+}
