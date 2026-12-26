@@ -808,3 +808,48 @@ func TestRawSyncBackfillOwnsOverlappingRootsLikeWatch(t *testing.T) {
 	assert.Positive(t, result.Unchanged)
 	assert.Zero(t, result.Captured, "watch must not upload a transcript backfill already sent")
 }
+
+func TestRawSyncBackfillS3OversizedSourceCanShrinkAndResume(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	root := t.TempDir()
+	path := filepath.Join(root, "project", "session", "subagents", "agent-child.jsonl")
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+	require.NoError(t, os.WriteFile(path, []byte("{}\n"), 0o600))
+	// Neither entry exceeds the limit alone. The sparse companion makes
+	// their complete restored source exceed the S3 limit by three bytes.
+	companion, ok := parser.ClaudeSubagentMetaPath(path)
+	require.True(t, ok)
+	require.NoError(t, os.WriteFile(companion, nil, 0o600))
+	require.NoError(t, os.Truncate(companion, 512<<20))
+	store, err := rawcheckpoint.OpenWithOptions(ctx, filepath.Join(t.TempDir(), "checkpoint.db"),
+		rawcheckpoint.Options{MaxOutboxBytes: 1 << 20})
+	require.NoError(t, err)
+	defer store.Close()
+	require.NoError(t, store.SetDevice(ctx, "device-a"))
+	cfg := config.Config{AgentDirs: map[parser.AgentType][]string{parser.AgentClaude: {root}}}
+	transport := &acceptingRawSyncBackfillTransport{}
+	backfill := rawSyncBackfillConfig{
+		RunID: "run-shrink", DeviceID: "device-a", Server: "https://storage.example.test",
+		Providers: []string{"claude"}, Format: "json", BatchSize: 64, s3Transport: transport,
+	}
+	selected, err := selectRawSyncBackfillProviders(cfg, backfill.Providers)
+	require.NoError(t, err)
+	spec, err := rawSyncBackfillSpec(ctx, store, backfill, selected)
+	require.NoError(t, err)
+	var output testBuffer
+	attempt := func() error {
+		output.Reset()
+		return runRawSyncBackfillAttempt(ctx, &output, backfill, store, spec, []parser.Provider{selected[0].Provider}, transport)
+	}
+	require.Error(t, attempt())
+	progress := decodeRawSyncBackfillProgress(t, output.String())
+	require.Zero(t, progress.Captured)
+	require.Zero(t, progress.Pending)
+	require.NotContains(t, progress.Failures, "capacity")
+	require.Zero(t, transport.commits)
+	require.NoError(t, os.WriteFile(companion, []byte("{}"), 0o600))
+	require.NoError(t, attempt())
+	require.Equal(t, 1, transport.commits)
+	require.True(t, decodeRawSyncBackfillProgress(t, output.String()).Complete)
+}

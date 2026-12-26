@@ -18,7 +18,6 @@ import (
 	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/db"
 	"go.kenn.io/agentsview/internal/parser"
-	"go.kenn.io/agentsview/internal/rawcapture"
 	"go.kenn.io/agentsview/internal/rawcheckpoint"
 	"go.kenn.io/agentsview/internal/rawclient"
 	"go.kenn.io/agentsview/internal/rawupload"
@@ -28,6 +27,8 @@ import (
 const defaultRawSyncBackfillBatch = 128
 
 type rawSyncBackfillConfig struct {
+	S3Bucket          string
+	s3Transport       rawupload.Transport
 	Server            string
 	DeviceID          string
 	AllowInsecureHTTP bool
@@ -53,11 +54,16 @@ func newRawSyncBackfillCommand() *cobra.Command {
 		Use:   "backfill",
 		Short: "Upload a finite snapshot of configured raw session sources",
 		Long: "Upload a finite snapshot of configured raw session sources.\n\n" +
-			"The device credential is read from AGENTSVIEW_RAW_SYNC_CREDENTIAL or " +
+			"With --s3-bucket use a dedicated bucket. Set AGENTSVIEW_S3_KEY_FILE for client-side encryption. Otherwise S3 stores plaintext. " +
+			"Set AWS_S3_ENDPOINT, AWS_REGION, AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.\n" +
+			"Otherwise the device credential is read from AGENTSVIEW_RAW_SYNC_CREDENTIAL or " +
 			"[raw_sync] credential_file; it cannot be passed as an argument.",
 		SilenceUsage: true,
 		Args:         cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if cmd.Flags().Changed("s3-bucket") && cfg.S3Bucket == "" {
+				return errors.New("--s3-bucket cannot be empty")
+			}
 			cfg.Format = outputFormat(cmd)
 			appCfg, err := config.LoadReadOnlyFor(config.ScopeLocal)
 			if errors.Is(err, config.ErrRawSyncHostedEnv) || errors.Is(err, config.ErrRawSyncConfig) {
@@ -66,16 +72,37 @@ func newRawSyncBackfillCommand() *cobra.Command {
 			if err != nil {
 				return errors.New("raw-sync backfill: configuration could not be loaded")
 			}
-			conn, err := resolveRawSyncConnection(
-				appCfg, cfg.Server, cfg.DeviceID, cfg.AllowInsecureHTTP,
-			)
-			if err != nil {
-				return fmt.Errorf("raw-sync backfill: %w", err)
+			var credential string
+			if cfg.S3Bucket != "" {
+				if cfg.Server != "" || cfg.DeviceID != "" {
+					return errors.New("--s3-bucket is incompatible with --server and --device-id")
+				}
+				store, dest, err := openRawS3(cmd.Context(), cfg.S3Bucket, cfg.AllowInsecureHTTP)
+				if err != nil {
+					return err
+				}
+				if store.ReadOnly() {
+					return errors.New("S3 backfill requires the writer key")
+				}
+				cfg.Server = dest
+				cfg.DeviceID = store.Identity().DeviceID
+				cfg.s3Transport = &rawS3Push{Transport: store}
+			} else {
+				if rawS3EncryptionRequested() {
+					return errors.New("encrypted raw-sync backfill requires --s3-bucket")
+				}
+				conn, err := resolveRawSyncConnection(
+					appCfg, cfg.Server, cfg.DeviceID, cfg.AllowInsecureHTTP,
+				)
+				if err != nil {
+					return fmt.Errorf("raw-sync backfill: %w", err)
+				}
+				cfg.Server = conn.Server
+				cfg.DeviceID = conn.DeviceID
+				cfg.AllowInsecureHTTP = conn.AllowInsecureHTTP
+				credential = conn.Credential
 			}
-			cfg.Server = conn.Server
-			cfg.DeviceID = conn.DeviceID
-			cfg.AllowInsecureHTTP = conn.AllowInsecureHTTP
-			normalized, err := normalizeRawSyncBackfillConfig(cfg, conn.Credential)
+			normalized, err := normalizeRawSyncBackfillConfig(cfg, credential)
 			if err != nil {
 				return fmt.Errorf("raw-sync backfill: %w", err)
 			}
@@ -84,10 +111,11 @@ func newRawSyncBackfillCommand() *cobra.Command {
 			)
 			defer stop()
 			return runRawSyncBackfillWithConfig(
-				ctx, cmd.OutOrStdout(), appCfg, normalized, conn.Credential,
+				ctx, cmd.OutOrStdout(), appCfg, normalized, credential,
 			)
 		},
 	}
+	cmd.Flags().StringVar(&cfg.S3Bucket, "s3-bucket", "", "Push to a dedicated bucket (plaintext unless AGENTSVIEW_S3_KEY_FILE is set)")
 	cmd.Flags().StringVar(&cfg.Server, "server", "", "Raw-sync server URL (or AGENTSVIEW_RAW_SYNC_URL)")
 	cmd.Flags().StringVar(&cfg.DeviceID, "device-id", "", "Provisioned device ID (or AGENTSVIEW_RAW_SYNC_DEVICE_ID)")
 	cmd.Flags().BoolVar(&cfg.AllowInsecureHTTP, "allow-insecure-http", false, "Allow HTTP only for a loopback raw-sync server")
@@ -107,8 +135,10 @@ func normalizeRawSyncBackfillConfig(
 		AllowInsecureHTTP: cfg.AllowInsecureHTTP,
 		Debounce:          time.Second, Interval: time.Second, AuditLimit: 1,
 	}
-	if err := validateRawSyncWatchConfig(connection, credential); err != nil {
-		return cfg, err
+	if cfg.s3Transport == nil {
+		if err := validateRawSyncWatchConfig(connection, credential); err != nil {
+			return cfg, err
+		}
 	}
 	cfg.Server = strings.TrimRight(strings.TrimSpace(cfg.Server), "/")
 	if !validRawSyncBackfillRunID(cfg.RunID) {
@@ -280,11 +310,14 @@ func runRawSyncBackfillWithConfig(
 	if err != nil {
 		return rawSyncBackfillResultError(err, false)
 	}
-	client, err := rawclient.NewClient(rawclient.Config{
-		BaseURL: cfg.Server, DeviceID: cfg.DeviceID, Credential: credential,
-	})
-	if err != nil {
-		return errors.New("raw-sync backfill: transport configuration is invalid")
+	client := cfg.s3Transport
+	if client == nil {
+		client, err = rawclient.NewClient(rawclient.Config{
+			BaseURL: cfg.Server, DeviceID: cfg.DeviceID, Credential: credential,
+		})
+		if err != nil {
+			return errors.New("raw-sync backfill: transport configuration is invalid")
+		}
 	}
 	providers := make([]parser.Provider, 0, len(selected))
 	for _, item := range selected {
@@ -304,14 +337,20 @@ func runRawSyncBackfillAttempt(
 	providers []parser.Provider,
 	transport rawupload.Transport,
 ) error {
+	capturer, uploader := newRawSyncPipeline(store, transport, cfg.DeviceID, cfg.s3Transport != nil)
 	progress, runErr := rawwatch.RunBackfill(
-		ctx, store, rawcapture.New(store), rawupload.New(store, transport, cfg.DeviceID),
+		ctx, store, capturer, uploader,
 		rawwatch.BackfillOptions{Spec: spec, Providers: providers, BatchSize: cfg.BatchSize},
 	)
 	progress, runErr = recoverRawSyncBackfillProgress(ctx, store, spec, progress, runErr)
 	emitted := progress.RunID != ""
 	if emitted {
-		if err := writeRawSyncBackfillProgress(out, cfg.Format, progress); err != nil {
+		var committed []rawS3Commit
+		if push, ok := transport.(*rawS3Push); ok {
+			// RunBackfill has joined the uploader before progress is emitted.
+			committed = push.committed
+		}
+		if err := writeRawSyncBackfillProgress(out, cfg.Format, progress, committed...); err != nil {
 			return errors.New("raw-sync backfill: output could not be written")
 		}
 	}
@@ -566,9 +605,13 @@ func writeRawSyncBackfillProgress(
 	out io.Writer,
 	format string,
 	progress rawcheckpoint.BackfillProgress,
+	committed ...rawS3Commit,
 ) error {
 	if format == "json" {
-		payload, err := json.Marshal(progress)
+		payload, err := json.Marshal(struct {
+			rawcheckpoint.BackfillProgress
+			Committed []rawS3Commit `json:"committed,omitempty"`
+		}{progress, committed})
 		if err != nil {
 			return err
 		}

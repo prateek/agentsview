@@ -7,6 +7,7 @@ ignore node_modules
 
 require (
 	cloud.google.com/go v0.123.0
+	filippo.io/age v1.4.0
 	github.com/BurntSushi/toml v1.6.0
 	github.com/ClickHouse/clickhouse-go/v2 v2.52.0
 	github.com/asg017/sqlite-vec-go-bindings v0.1.6
@@ -75,6 +76,7 @@ require (
 	cloud.google.com/go/auth v0.24.5 // indirect
 	cloud.google.com/go/compute/metadata v0.10.0 // indirect
 	dario.cat/mergo v1.0.2 // indirect
+	filippo.io/hpke v0.4.0 // indirect
 	github.com/Azure/go-ansiterm v0.0.0-20261006220739-8c912ac31dd4 // indirect
 	github.com/ClickHouse/ch-go v0.76.0 // indirect
 	github.com/Masterminds/semver/v3 v3.5.0 // indirect

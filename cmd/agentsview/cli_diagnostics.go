@@ -293,6 +293,10 @@ func recoveryCommandName(cmd *cobra.Command) string {
 	for child.Parent() != nil && child.Parent() != top {
 		child = child.Parent()
 	}
+	if (child.Name() == "raw" || child.Name() == "raw-sync") &&
+		(strings.HasPrefix(cmd.Name(), "s3-") || cmd.Flags().Changed("s3-bucket")) {
+		return "raw-s3"
+	}
 	return child.Name()
 }
 
@@ -390,6 +394,11 @@ func applyCLIRecovery(cmd *cobra.Command, err error, d *cliDiagnosticError) {
 	if _, ok := errors.AsType[*url.Error](err); ok {
 		d.kind, d.code, d.display = "unavailable", cliUnavailableExitCode, "network request failed"
 		recoveryName := recoveryCommandName(cmd)
+		if recoveryName == "raw-s3" {
+			d.display = "cannot reach S3 archive"
+			d.hint = "check AWS_S3_ENDPOINT and network access to the bucket. " + commandHelpHint(cmd)
+			return
+		}
 		if recoveryName == "raw" || recoveryName == "raw-sync" {
 			d.display = "cannot reach raw-sync server"
 			d.hint = "check --server or AGENTSVIEW_RAW_SYNC_URL and the raw-sync server's status, then retry; " + commandHelpHint(cmd)
