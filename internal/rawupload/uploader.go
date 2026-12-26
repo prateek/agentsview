@@ -53,10 +53,13 @@ type Result struct {
 
 // Uploader drains generations from one durable checkpoint store.
 type Uploader struct {
-	store     *rawcheckpoint.Store
-	transport Transport
-	deviceID  string
-	now       func() time.Time
+	// ValidateEntries applies permanent destination limits to generations
+	// queued before capture enforced them. It runs before any remote I/O.
+	ValidateEntries func([]rawsync.Entry) error
+	store           *rawcheckpoint.Store
+	transport       Transport
+	deviceID        string
+	now             func() time.Time
 }
 
 // New constructs an uploader for one already-configured device.
@@ -105,6 +108,11 @@ func (u *Uploader) uploadNext(ctx context.Context, runID string) (Result, bool, 
 		return Result{}, true, u.recordFailure(ctx, manifest.CaptureID, err)
 	}
 	if !committed {
+		if u.ValidateEntries != nil {
+			if err := u.ValidateEntries(manifest.Entries); err != nil {
+				return Result{}, true, u.rejectGeneration(ctx, manifest.CaptureID, err)
+			}
+		}
 		objects := manifestObjects(manifest)
 		missing, err := missingObjects(ctx, u.transport, manifest.Provider, objects)
 		if err != nil {
@@ -195,12 +203,7 @@ func (u *Uploader) recordFailure(
 		retryAt = u.now().UTC().Add(transientBackoff(attempts))
 	}
 	if class == rawcheckpoint.GenerationFailurePermanent {
-		if err := u.store.RecordGenerationFailure(
-			ctx, u.deviceID, captureID, class, time.Time{},
-		); err != nil {
-			return errors.Join(cause, err)
-		}
-		return errors.Join(ErrPermanentFailure, cause)
+		return u.rejectGeneration(ctx, captureID, cause)
 	}
 	if err := u.store.RecordGenerationFailure(
 		ctx, u.deviceID, captureID, class, retryAt,
@@ -208,6 +211,15 @@ func (u *Uploader) recordFailure(
 		return errors.Join(cause, err)
 	}
 	return cause
+}
+
+func (u *Uploader) rejectGeneration(ctx context.Context, captureID string, cause error) error {
+	if err := u.store.RecordGenerationFailure(
+		ctx, u.deviceID, captureID, rawcheckpoint.GenerationFailurePermanent, time.Time{},
+	); err != nil {
+		return errors.Join(cause, err)
+	}
+	return errors.Join(ErrPermanentFailure, cause)
 }
 
 func transientBackoff(previousAttempts int) time.Duration {

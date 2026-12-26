@@ -448,3 +448,29 @@ func queuedUploadTestGenerationAt(
 	require.NoError(t, store.CommitCapture(t.Context(), reservation.ID, generation))
 	return store, generation
 }
+
+func TestPendingGenerationOverDestinationLimitDoesNotRetry(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store, generation := queuedUploadTestGeneration(t)
+	transport := &uploadTransportStub{}
+	uploader := New(store, transport, "device-a")
+	uploader.ValidateEntries = func(entries []rawsync.Entry) error {
+		require.Len(t, entries, 1)
+		require.Equal(t, generation.Entries[0].Length, entries[0].Length)
+		return rawsync.ErrInvalid
+	}
+	_, found, err := uploader.UploadNext(ctx)
+	require.True(t, found)
+	require.ErrorIs(t, err, ErrPermanentFailure)
+	require.ErrorIs(t, err, rawsync.ErrInvalid)
+	require.Empty(t, transport.missingBatches)
+	require.Zero(t, transport.commitCalls)
+	base, exists, err := store.CaptureBase(ctx, generation.Source)
+	require.NoError(t, err)
+	require.True(t, exists)
+	require.True(t, base.PermanentlyRejected)
+	_, found, err = uploader.UploadNext(ctx)
+	require.NoError(t, err)
+	require.False(t, found)
+}
