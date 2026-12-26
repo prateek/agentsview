@@ -21,7 +21,7 @@ func historyStore(t *testing.T) (*Store, string) {
 	require.NoError(t, err)
 	id, err := rawsync.NewAuthIdentity(Prefix, "test-writer")
 	require.NoError(t, err)
-	return &Store{objects: objects, id: id}, root
+	return &Store{objects: objects, mode: objects, id: id}, root
 }
 
 func putHistoryFile(t *testing.T, s *Store, source, parent, data string) rawsync.Manifest {
@@ -102,4 +102,45 @@ func TestArchiveRejectsLocalRemoval(t *testing.T) {
 	s, _ := historyStore(t)
 	_, err := s.CommitManifest(t.Context(), rawsync.Manifest{Kind: rawsync.ManifestTombstone})
 	require.ErrorContains(t, err, "local removals")
+}
+
+func commitSharedCompanion(t *testing.T, s *Store) (rawsync.CommitResult, rawsync.CommitResult) {
+	t.Helper()
+	ctx := t.Context()
+
+	// An appended transcript retains its prefix object. A new fork can
+	// capture the same bytes as one companion object.
+	parent := putHistoryFile(t, s, "parent", "", "prefix")
+	first, err := s.CommitManifest(ctx, parent)
+	require.NoError(t, err)
+	appended := putHistoryFile(t, s, "parent", first.Receipt, "suffix")
+	appended.Entries[0].Length += parent.Entries[0].Length
+	appended.Entries[0].Objects = append(parent.Entries[0].Objects, appended.Entries[0].Objects...)
+	latest, err := s.CommitManifest(ctx, appended)
+	require.NoError(t, err)
+	fork, err := s.CommitManifest(ctx, putHistoryFile(t, s, "fork", "", "prefixsuffix"))
+	require.NoError(t, err)
+	return latest, fork
+}
+
+func TestSharedCompanionAcrossObjectBoundaries(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s, _ := historyStore(t)
+	_, fork := commitSharedCompanion(t, s)
+	dest := filepath.Join(t.TempDir(), "latest")
+	report, err := s.Restore(ctx, dest, "")
+	require.NoError(t, err)
+	require.Equal(t, 1, report.Files)
+	data, err := os.ReadFile(filepath.Join(dest, "claude", "root-a", "demo", "one.jsonl"))
+	require.NoError(t, err)
+	require.Equal(t, "prefixsuffix", string(data))
+
+	// An equal-length change is still a conflict.
+	_, err = s.CommitManifest(ctx, putHistoryFile(t, s, "fork", fork.Receipt, "prefixsuffiX"))
+	require.NoError(t, err)
+	dest = filepath.Join(t.TempDir(), "conflict")
+	_, err = s.Restore(ctx, dest, "")
+	require.ErrorContains(t, err, "conflicting shared")
+	require.NoDirExists(t, dest)
 }

@@ -18,7 +18,6 @@ import (
 	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/db"
 	"go.kenn.io/agentsview/internal/parser"
-	"go.kenn.io/agentsview/internal/rawcapture"
 	"go.kenn.io/agentsview/internal/rawcheckpoint"
 	"go.kenn.io/agentsview/internal/rawclient"
 	"go.kenn.io/agentsview/internal/rawupload"
@@ -55,13 +54,16 @@ func newRawSyncBackfillCommand() *cobra.Command {
 		Use:   "backfill",
 		Short: "Upload a finite snapshot of configured raw session sources",
 		Long: "Upload a finite snapshot of configured raw session sources.\n\n" +
-			"With --s3-bucket the experimental mode stores plaintext in a dedicated bucket. " +
+			"With --s3-bucket use a dedicated bucket. Set AGENTSVIEW_S3_KEY_FILE for client-side encryption. Otherwise S3 stores plaintext. " +
 			"Set AWS_S3_ENDPOINT, AWS_REGION, AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.\n" +
 			"Otherwise the device credential is read from AGENTSVIEW_RAW_SYNC_CREDENTIAL or " +
 			"[raw_sync] credential_file; it cannot be passed as an argument.",
 		SilenceUsage: true,
 		Args:         cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if cmd.Flags().Changed("s3-bucket") && cfg.S3Bucket == "" {
+				return errors.New("--s3-bucket cannot be empty")
+			}
 			cfg.Format = outputFormat(cmd)
 			appCfg, err := config.LoadReadOnlyFor(config.ScopeLocal)
 			if errors.Is(err, config.ErrRawSyncHostedEnv) || errors.Is(err, config.ErrRawSyncConfig) {
@@ -79,10 +81,16 @@ func newRawSyncBackfillCommand() *cobra.Command {
 				if err != nil {
 					return err
 				}
+				if store.ReadOnly() {
+					return errors.New("S3 backfill requires the writer key")
+				}
 				cfg.Server = dest
 				cfg.DeviceID = store.Identity().DeviceID
 				cfg.s3Transport = &rawS3Push{Transport: store}
 			} else {
+				if rawS3EncryptionRequested() {
+					return errors.New("encrypted raw-sync backfill requires --s3-bucket")
+				}
 				conn, err := resolveRawSyncConnection(
 					appCfg, cfg.Server, cfg.DeviceID, cfg.AllowInsecureHTTP,
 				)
@@ -107,7 +115,7 @@ func newRawSyncBackfillCommand() *cobra.Command {
 			)
 		},
 	}
-	cmd.Flags().StringVar(&cfg.S3Bucket, "s3-bucket", "", "Experimental plaintext S3 push to a dedicated single-writer bucket")
+	cmd.Flags().StringVar(&cfg.S3Bucket, "s3-bucket", "", "Push to a dedicated bucket (plaintext unless AGENTSVIEW_S3_KEY_FILE is set)")
 	cmd.Flags().StringVar(&cfg.Server, "server", "", "Raw-sync server URL (or AGENTSVIEW_RAW_SYNC_URL)")
 	cmd.Flags().StringVar(&cfg.DeviceID, "device-id", "", "Provisioned device ID (or AGENTSVIEW_RAW_SYNC_DEVICE_ID)")
 	cmd.Flags().BoolVar(&cfg.AllowInsecureHTTP, "allow-insecure-http", false, "Allow HTTP only for a loopback raw-sync server")
@@ -329,8 +337,9 @@ func runRawSyncBackfillAttempt(
 	providers []parser.Provider,
 	transport rawupload.Transport,
 ) error {
+	capturer, uploader := newRawSyncPipeline(store, transport, cfg.DeviceID, cfg.s3Transport != nil)
 	progress, runErr := rawwatch.RunBackfill(
-		ctx, store, rawcapture.New(store), rawupload.New(store, transport, cfg.DeviceID),
+		ctx, store, capturer, uploader,
 		rawwatch.BackfillOptions{Spec: spec, Providers: providers, BatchSize: cfg.BatchSize},
 	)
 	progress, runErr = recoverRawSyncBackfillProgress(ctx, store, spec, progress, runErr)

@@ -11,6 +11,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.kenn.io/agentsview/internal/s3layout"
 )
 
 func TestPublishS3Transcript(t *testing.T) {
@@ -29,6 +30,9 @@ func TestPublishS3Transcript(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if serveNativeMode(w, r) {
+					return
+				}
 				assert.Equal(t, "/history/desk/raw/claude/"+relative, r.URL.Path)
 				switch r.Method {
 				case http.MethodPut:
@@ -48,7 +52,7 @@ func TestPublishS3Transcript(t *testing.T) {
 					}
 					_, _ = io.WriteString(w, value)
 				default:
-					t.Errorf("unexpected method %s", r.Method)
+					assert.Failf(t, "unexpected request", "method %s", r.Method)
 				}
 			}))
 			t.Cleanup(server.Close)
@@ -69,7 +73,7 @@ func TestPublishS3Transcript(t *testing.T) {
 
 func TestPublishS3TranscriptDestination(t *testing.T) {
 	t.Setenv("AWS_ACCESS_KEY_ID", "")
-	for _, dst := range []string{"s3://history/raw/claude", "s3://history/desk/raw/codex", "s3://history/a/../raw/claude", "s3://user@history/desk/raw/claude", "https://history/desk/raw/claude"} {
+	for _, dst := range []string{"s3://history/agentsview-raw-v1/raw/claude", "s3://history/raw/claude", "s3://history/desk/raw/codex", "s3://history/a/../raw/claude", "s3://user@history/desk/raw/claude", "https://history/desk/raw/claude"} {
 		_, err := PublishS3Transcript(t.Context(), dst, AgentClaude, "project/one.jsonl", nil, false)
 		require.Error(t, err)
 		assert.NotContains(t, err.Error(), "credentials")
@@ -106,6 +110,9 @@ func TestPublishS3TranscriptAppend(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var wrote atomic.Bool
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if serveNativeMode(w, r) {
+					return
+				}
 				switch r.Method {
 				case http.MethodGet:
 					if wrote.Load() {
@@ -133,7 +140,7 @@ func TestPublishS3TranscriptAppend(t *testing.T) {
 						_, _ = io.WriteString(w, "<Error><Code>PreconditionFailed</Code></Error>")
 					}
 				default:
-					t.Errorf("unexpected method %s", r.Method)
+					assert.Failf(t, "unexpected request", "method %s", r.Method)
 				}
 			}))
 			t.Cleanup(srv.Close)
@@ -151,4 +158,123 @@ func TestPublishS3TranscriptAppend(t *testing.T) {
 			assert.Equal(t, tc.want, got.Status)
 		})
 	}
+}
+
+func serveNativeMode(w http.ResponseWriter, r *http.Request) bool {
+	switch {
+	case r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2":
+		writeModeListing(w, s3layout.ModeKey)
+	case r.Method == http.MethodGet && r.URL.Path == "/history/"+s3layout.ModeKey:
+		_, _ = io.WriteString(w, nativeMode)
+	default:
+		return false
+	}
+	return true
+}
+
+func writeModeListing(w http.ResponseWriter, key string) {
+	contents, count := "", 0
+	if key != "" {
+		contents, count = "<Contents><Key>"+key+"</Key></Contents>", 1
+	}
+	_, _ = fmt.Fprintf(w, "<ListBucketResult><IsTruncated>false</IsTruncated><KeyCount>%d</KeyCount>%s</ListBucketResult>", count, contents)
+}
+
+func TestPublishS3TranscriptBucketGuard(t *testing.T) {
+	const encrypted = "agentsview-raw-encrypted-v1\nopaque\n"
+	const transcript = "original\nnext\n"
+	for _, tc := range []struct {
+		name, key, marker            string
+		listError, readError, append bool
+		claimStatus                  int
+		want                         string
+	}{
+		{name: "reserve empty bucket", claimStatus: 200, marker: nativeMode, want: "created"},
+		{name: "concurrent native writer", claimStatus: 412, marker: nativeMode, want: "created"},
+		{name: "concurrent encrypted writer", claimStatus: 412, marker: encrypted},
+		{name: "denied claim", claimStatus: 403},
+		{name: "denied list", listError: true},
+		{name: "denied read", key: s3layout.ModeKey, readError: true},
+		{name: "denied readback", claimStatus: 200, readError: true},
+		{name: "changed readback", claimStatus: 200, marker: encrypted},
+		{name: "extra marker bytes", key: s3layout.ModeKey, marker: nativeMode + "extra"},
+		{name: "encrypted", key: s3layout.ModeKey, marker: encrypted},
+		{name: "encrypted append", key: s3layout.ModeKey, marker: encrypted, append: true},
+		{name: "unencrypted archive", key: s3layout.ModeKey, marker: "agentsview-raw-v1\n"},
+		{name: "orphaned encrypted archive", key: "agentsview-raw-encrypted-v1/blob"},
+		{name: "legacy plaintext archive", key: "agentsview-raw-v1/blob"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var claimed, checked atomic.Bool
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Query().Get("list-type") == "2":
+					assert.Equal(t, "agentsview-raw-", r.URL.Query().Get("prefix"))
+					assert.Equal(t, "1", r.URL.Query().Get("max-keys"))
+					if tc.listError {
+						w.WriteHeader(http.StatusForbidden)
+						return
+					}
+					writeModeListing(w, tc.key)
+				case r.URL.Path == "/history/agentsview-raw-mode-v1":
+					if r.Method == http.MethodPut {
+						assert.False(t, claimed.Swap(true))
+						assert.Equal(t, "*", r.Header.Get("If-None-Match"))
+						body, err := io.ReadAll(r.Body)
+						assert.NoError(t, err)
+						assert.Equal(t, nativeMode, string(body))
+						if assert.NotZero(t, tc.claimStatus) {
+							w.WriteHeader(tc.claimStatus)
+						}
+						return
+					}
+					assert.Equal(t, http.MethodGet, r.Method)
+					assert.Equal(t, tc.claimStatus != 0, claimed.Load())
+					if tc.readError {
+						w.WriteHeader(http.StatusForbidden)
+						return
+					}
+					checked.Store(true)
+					_, _ = io.WriteString(w, tc.marker)
+				default:
+					assert.NotEmpty(t, tc.want, "transcript request before bucket was safe")
+					assert.True(t, checked.Load())
+					_, _ = io.WriteString(w, transcript)
+				}
+			}))
+			t.Cleanup(srv.Close)
+			t.Setenv("AWS_ACCESS_KEY_ID", "example")
+			t.Setenv("AWS_SECRET_ACCESS_KEY", "example")
+			t.Setenv("AWS_REGION", "us-east-1")
+			t.Setenv("AWS_S3_ENDPOINT", srv.URL)
+			got, err := PublishS3Transcript(t.Context(), "s3://history/desk/raw/claude", AgentClaude, "project/one.jsonl", []byte(transcript), tc.append)
+			assert.Equal(t, tc.claimStatus != 0, claimed.Load())
+			if tc.want == "" {
+				require.Error(t, err)
+				assert.NotContains(t, err.Error(), "opaque")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got.Status)
+		})
+	}
+}
+
+func TestPublishS3TranscriptRefusesRedirect(t *testing.T) {
+	other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		assert.Fail(t, "redirect exposed the native transcript to an unchecked endpoint")
+	}))
+	t.Cleanup(other.Close)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !serveNativeMode(w, r) {
+			http.Redirect(w, r, other.URL, http.StatusTemporaryRedirect)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("AWS_ACCESS_KEY_ID", "example")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "example")
+	t.Setenv("AWS_REGION", "us-east-1")
+	t.Setenv("AWS_S3_ENDPOINT", srv.URL)
+	_, err := PublishS3Transcript(t.Context(), "s3://history/desk/raw/claude", AgentClaude, "project/one.jsonl", []byte("original"), false)
+	require.Error(t, err)
 }

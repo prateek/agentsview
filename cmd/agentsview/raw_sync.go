@@ -25,6 +25,7 @@ import (
 	"go.kenn.io/agentsview/internal/rawcapture"
 	"go.kenn.io/agentsview/internal/rawcheckpoint"
 	"go.kenn.io/agentsview/internal/rawclient"
+	"go.kenn.io/agentsview/internal/raws3"
 	"go.kenn.io/agentsview/internal/rawupload"
 	"go.kenn.io/agentsview/internal/rawwatch"
 	syncpkg "go.kenn.io/agentsview/internal/sync"
@@ -71,6 +72,9 @@ func newRawSyncCommand() *cobra.Command {
 	}
 	cmd.AddCommand(newRawSyncWatchCommand())
 	cmd.AddCommand(newRawSyncBackfillCommand(), newRawS3Read(false), newRawS3Read(true))
+	cmd.AddCommand(newRawS3Keygen())
+	cmd.AddCommand(newRawS3Cache(false), newRawS3Cache(true), newRawS3EvictNative())
+	cmd.AddCommand(newRawS3PushCommand(false), newRawS3PushCommand(true))
 	cmd.AddCommand(newRawSyncStatusCommand())
 	cmd.AddCommand(newRawSyncCleanUploadsCommand())
 	cmd.AddCommand(newRawSyncServerStatusCommand())
@@ -92,6 +96,9 @@ func newRawSyncWatchCommand() *cobra.Command {
 				cmd.Context(), os.Interrupt, syscall.SIGTERM,
 			)
 			defer stop()
+			if rawS3EncryptionRequested() {
+				return errors.New("hosted raw-sync watch cannot encrypt S3 archives")
+			}
 			if err := runRawSyncWatch(ctx, cfg); err != nil {
 				return fmt.Errorf("raw-sync watch: %w", err)
 			}
@@ -123,6 +130,7 @@ func newRawSyncStatusCommand() *cobra.Command {
 }
 
 type rawSyncConnection struct {
+	archive           *rawS3Archive
 	Server            string
 	DeviceID          string
 	Credential        string
@@ -177,13 +185,31 @@ func resolveRawSyncConnection(
 	return conn, nil
 }
 
+// Watch and finite backfills use the same destination limits, including for
+// generations already in the checkpoint when the process starts.
+func newRawSyncPipeline(
+	store *rawcheckpoint.Store, client rawupload.Transport, deviceID string, archive bool,
+) (*rawcapture.Capturer, *rawupload.Uploader) {
+	capturer := rawcapture.New(store)
+	uploader := rawupload.New(store, client, deviceID)
+	if archive {
+		capturer.MaxSourceBytes = raws3.MaxObjectBytes
+		uploader.ValidateEntries = raws3.CheckSourceSize
+	}
+	return capturer, uploader
+}
+
 func openRawSyncRuntime(
 	ctx context.Context,
 	appCfg config.Config,
 	conn rawSyncConnection,
 	auditLimit int,
 ) (*rawSyncRuntime, error) {
-	providers, roots, err := rawSyncProvidersAndRoots(ctx, appCfg)
+	var selected []string
+	if conn.archive != nil {
+		selected = conn.archive.providers
+	}
+	providers, roots, err := rawSyncProvidersAndRoots(ctx, appCfg, selected...)
 	if err != nil {
 		return nil, err
 	}
@@ -203,21 +229,23 @@ func openRawSyncRuntime(
 		_ = store.Close()
 		return nil, err
 	}
-	client, err := rawclient.NewClient(rawclient.Config{
-		BaseURL: conn.Server, DeviceID: conn.DeviceID, Credential: conn.Credential,
-	})
-	if err != nil {
-		_ = store.Close()
-		return nil, err
+	var client rawupload.Transport
+	newAuditor := rawwatch.NewAuditor
+	if conn.archive != nil {
+		client = conn.archive.store
+		newAuditor = rawwatch.NewArchiveAuditor
+	} else {
+		client, err = rawclient.NewClient(rawclient.Config{
+			BaseURL: conn.Server, DeviceID: conn.DeviceID, Credential: conn.Credential,
+		})
+		if err != nil {
+			_ = store.Close()
+			return nil, err
+		}
 	}
-	capturer := rawcapture.New(store)
-	auditor := rawwatch.NewAuditor(store, capturer, auditLimit)
-	worker := rawwatch.NewWorker(
-		providers,
-		capturer,
-		auditor,
-		rawupload.New(store, client, conn.DeviceID),
-	)
+	capturer, uploader := newRawSyncPipeline(store, client, conn.DeviceID, conn.archive != nil)
+	auditor := newAuditor(store, capturer, auditLimit)
+	worker := rawwatch.NewWorker(providers, capturer, auditor, uploader)
 	return &rawSyncRuntime{
 		store:     store,
 		auditor:   auditor,
@@ -265,6 +293,10 @@ func runRawSyncWatch(ctx context.Context, watchCfg rawSyncWatchConfig) error {
 	if err := validateRawSyncWatchConfig(watchCfg, conn.Credential); err != nil {
 		return err
 	}
+	return runRawSyncWatchWithConnection(ctx, appCfg, conn, watchCfg)
+}
+
+func runRawSyncWatchWithConnection(ctx context.Context, appCfg config.Config, conn rawSyncConnection, watchCfg rawSyncWatchConfig) error {
 	archiveOnly, err := archiveModeAfterRecovery(ctx, appCfg)
 	if err != nil {
 		return err
@@ -494,6 +526,7 @@ func rawSyncWatchCallback(
 func rawSyncProvidersAndRoots(
 	ctx context.Context,
 	cfg config.Config,
+	selected ...string,
 ) ([]parser.Provider, []syncpkg.WatchRoot, error) {
 	var providers []parser.Provider
 	rootIndex := make(map[string]int)
@@ -503,6 +536,9 @@ func rawSyncProvidersAndRoots(
 			continue
 		}
 		def := factory.Definition()
+		if len(selected) > 0 && !slices.Contains(selected, string(def.Type)) {
+			continue
+		}
 		providerConfig, err := rawSyncProviderConfig(cfg, def.Type)
 		if err != nil {
 			return nil, nil, err
