@@ -2675,12 +2675,19 @@ func CodexReplayParentID(childPath string) (string, bool) {
 func codexReplayParentIDContext(
 	ctx context.Context, childPath string,
 ) (string, bool) {
-	if ctx.Err() != nil {
-		return "", false
+	id, err := readCodexReplayParentID(ctx, childPath)
+	return id, err == nil && id != ""
+}
+
+// Normal parsing tolerates missing optional lineage. Native retention must
+// distinguish an unreadable rollout from a rollout with no replay parent.
+func readCodexReplayParentID(ctx context.Context, childPath string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 	f, err := openCodexRolloutLines(childPath)
 	if err != nil {
-		return "", false
+		return "", err
 	}
 	defer f.Close()
 
@@ -2690,8 +2697,8 @@ func codexReplayParentIDContext(
 	scanner := bufio.NewScanner(ctxio.Reader{Context: ctx, Reader: f})
 	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
 	for scanner.Scan() {
-		if ctx.Err() != nil {
-			return "", false
+		if err := ctx.Err(); err != nil {
+			return "", err
 		}
 		line := strings.TrimSpace(scanner.Text())
 		if !gjson.Valid(line) {
@@ -2721,10 +2728,13 @@ func codexReplayParentIDContext(
 			continue
 		}
 	}
-	if scanner.Err() != nil || parentID == "" || !resolutionNeeded {
-		return "", false
+	if err := scanner.Err(); err != nil {
+		return "", err
 	}
-	return strings.Clone(parentID), true
+	if !resolutionNeeded {
+		return "", nil
+	}
+	return strings.Clone(parentID), nil
 }
 
 // parseSessionSnapshot parses exactly the raw-size snapshot captured from f.
