@@ -22,11 +22,13 @@ func TestSelectNativeFiles(t *testing.T) {
 	claude := filepath.Join(home, "projects")
 	codex := filepath.Join(home, "sessions")
 	const thread = "11111111-1111-4111-8111-111111111111"
-	chat := filepath.Join(claude, "demo", "first.jsonl")
+	chat := filepath.Join(claude, "demo", thread+".jsonl")
 	rollout := filepath.Join(codex, "2026", "01", "02", "rollout-2026-01-02T03-04-05-"+thread+".jsonl")
-	for _, name := range []string{chat, rollout} {
+	const claudeRecord = `{"type":"user","sessionId":"` + thread + `","uuid":"22222222-2222-4222-8222-222222222222","parentUuid":null,"message":{"role":"user","content":"hello"}}`
+	const codexRecord = `{"type":"session_meta","payload":{"id":"` + thread + `"}}`
+	for name, record := range map[string]string{chat: claudeRecord, rollout: codexRecord} {
 		require.NoError(t, os.MkdirAll(filepath.Dir(name), 0o700))
-		require.NoError(t, os.WriteFile(name, []byte("{}\n"), 0o600))
+		require.NoError(t, os.WriteFile(name, []byte(record+"\n"), 0o600))
 	}
 
 	cfg := config.Config{
@@ -74,6 +76,35 @@ func TestSelectNativeFiles(t *testing.T) {
 	}
 	_, err = selectNativeFiles(ctx, cfg, names, "another-device", revisions)
 	require.Error(t, err)
+
+	cfg.InstallationID = "writer"
+	cfg.ReportingMachineID = "local-machine"
+	cfg.SourceMachines = map[parser.AgentType]map[string]string{
+		parser.AgentClaude: {home: "local-machine", claude: "writer"},
+		parser.AgentCodex:  {home: "writer", codex: "local-machine"},
+	}
+	peer := selectBoth()
+	require.Contains(t, peer[0].Reason, "another machine")
+	require.Empty(t, peer[1].Reason)
+	cfg.SourceMachines = nil
+
+	const child = "33333333-3333-4333-8333-333333333333"
+	for path, contents := range map[string]string{
+		filepath.Join(filepath.Dir(chat), child+".jsonl"):                                   `{"type":"user","forkedFrom":{"sessionId":"` + thread + `"}}`,
+		filepath.Join(filepath.Dir(rollout), "rollout-2026-01-02T03-04-06-"+child+".jsonl"): `{"type":"session_meta","payload":{"id":"` + child + `","thread_source":"subagent","parent_thread_id":"` + thread + `"}}`,
+	} {
+		require.NoError(t, os.WriteFile(path, []byte(contents+"\n"), 0o600))
+	}
+	pinned, err := selectNativeFiles(ctx, cfg, names, device, revisions)
+	require.NoError(t, err)
+	require.Len(t, pinned, 4)
+	for _, c := range pinned {
+		if c.Revision.ID != "" {
+			require.Equal(t, "shared dependency", c.Reason)
+		} else {
+			require.NoError(t, os.Remove(c.Path))
+		}
+	}
 
 	revisions[0].Generation++
 	got := selectBoth()

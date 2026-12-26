@@ -2,13 +2,17 @@ package raws3
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 
+	"go.kenn.io/agentsview/internal/ctxio"
 	"go.kenn.io/agentsview/internal/rawderive"
 	"go.kenn.io/agentsview/internal/rawsync"
 	"go.kenn.io/kit/atomicfile"
@@ -57,7 +61,7 @@ func (s *Store) restoreRevisions(ctx context.Context, dest string, selected []Re
 	}
 	defer os.RemoveAll(tmp)
 	stage := filepath.Join(tmp, "tree")
-	if err = os.Mkdir(stage, 0700); err != nil {
+	if err = os.Mkdir(stage, 0o700); err != nil {
 		return report, err
 	}
 	materializer := rawderive.Materializer{Store: s, BaseDir: tmp, MaxTotalBytes: MaxObjectBytes}
@@ -109,8 +113,8 @@ func stageFiles(ctx context.Context, tree *rawderive.Materialization, dest strin
 		}
 		path := filepath.Join(dest, filepath.FromSlash(entry.Path))
 		if prior, ok := seen[path]; ok {
-			if prior.Length != entry.Length || !slices.Equal(prior.Objects, entry.Objects) {
-				return errors.New("conflicting shared S3 restore entries")
+			if err := checkCompanion(ctx, path, prior, entry); err != nil {
+				return err
 			}
 			continue
 		}
@@ -123,4 +127,55 @@ func stageFiles(ctx context.Context, tree *rawderive.Materialization, dest strin
 		seen[path] = entry
 	}
 	return nil
+}
+
+// A fork can capture an appended transcript as one object while the parent
+// retains separate chunks. Check the staged bytes against the new boundaries
+// without downloading the objects again.
+func checkCompanion(ctx context.Context, path string, prior, entry rawsync.Entry) error {
+	conflict := errors.New("conflicting shared S3 restore entries")
+	if prior.Length != entry.Length {
+		return conflict
+	}
+	if slices.Equal(prior.Objects, entry.Objects) {
+		return nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	reader := ctxio.Reader{Context: ctx, Reader: f}
+	for _, ref := range entry.Objects {
+		digest := sha256.New()
+		if _, err := io.CopyN(digest, reader, ref.Length); err != nil {
+			return err
+		}
+		if hex.EncodeToString(digest.Sum(nil)) != ref.SHA256 {
+			return conflict
+		}
+	}
+	return nil
+}
+
+// RestoreCurrent rechecks a single chain after Catalog has validated all
+// sources and the checkpoint. A new head or a missing ancestor blocks
+// removal. Never advance a checkpoint from this partial view.
+func (s *Store) RestoreCurrent(ctx context.Context, dest string, rev Revision) (Report, error) {
+	if !rev.Latest || rev.ID == "" {
+		return Report{}, errors.New("expected a current archive revision")
+	}
+	prefix := s.commitPrefix(rev.Manifest)
+	rows, err := s.listRows(ctx, prefix)
+	if err != nil {
+		return Report{}, err
+	}
+	history, err := s.decodeHistory(ctx, rows, prefix)
+	if err != nil {
+		return Report{}, err
+	}
+	if len(history) == 0 || history[len(history)-1].ID != rev.ID {
+		return Report{}, errors.New("archive head changed")
+	}
+	return s.restoreRevisions(ctx, dest, history[len(history)-1:])
 }

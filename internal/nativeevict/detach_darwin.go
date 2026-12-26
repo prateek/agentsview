@@ -1,4 +1,4 @@
-package main
+package nativeevict
 
 import (
 	"context"
@@ -114,7 +114,7 @@ func detachNative(ctx context.Context, path, staged string, digest [32]byte, bef
 
 func (src nativeEntry) detach(ctx context.Context, dst nativeEntry, original unix.Stat_t, digest [32]byte) error {
 	var dir unix.Stat_t
-	if unix.Fstat(dst.dir, &dir) != nil || dir.Dev != original.Dev || dir.Uid != uint32(os.Geteuid()) || dir.Mode&0777 != 0700 {
+	if unix.Fstat(dst.dir, &dir) != nil || dir.Dev != original.Dev || dir.Uid != uint32(os.Geteuid()) || dir.Mode&0o777 != 0o700 {
 		return errNativeUnsafe
 	}
 	if err := ctx.Err(); err != nil {
@@ -124,6 +124,11 @@ func (src nativeEntry) detach(ctx context.Context, dst nativeEntry, original uni
 		return errNativeChanged
 	}
 	if err := dst.discard(ctx, src.dir, original, digest); err != nil {
+		// If a probe could not be removed, recovery needs the staged
+		// original to prove the two links refer to the same file.
+		if errors.Is(err, errNativeStaged) {
+			return err
+		}
 		return errors.Join(err, src.restore(dst))
 	}
 	if unix.Fsync(dst.dir) != nil {

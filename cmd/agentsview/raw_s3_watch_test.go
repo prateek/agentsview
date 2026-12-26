@@ -29,7 +29,7 @@ func TestRawS3WatchSelectsOnlyRequestedProviders(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
 	codex := filepath.Join(root, "sessions")
-	require.NoError(t, os.Mkdir(codex, 0700))
+	require.NoError(t, os.Mkdir(codex, 0o700))
 	cfg := config.Config{AgentDirs: map[parser.AgentType][]string{
 		parser.AgentClaude: {t.TempDir()}, parser.AgentCodex: {codex},
 	}}

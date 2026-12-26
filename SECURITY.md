@@ -178,7 +178,18 @@ Each of these is off until you configure or run it.
 - **S3 publication.** `agentsview source publish` sends one original local
   transcript to the explicitly supplied S3 destination. Any principal that can
   read that object can see its contents, including secrets in the session.
-  Ingestion roots remain read-only.
+  Ingestion roots remain read-only. Use a dedicated private bucket. Native
+  publication and raw archives reserve separate buckets using a conditional
+  root marker. Protect the marker from deletion or replacement.
+- **S3 raw archives.** `source raw backfill --s3-bucket` and
+  `source raw s3-watch` upload original files and metadata in plaintext by
+  default. Configure client-side encryption before the first upload. Keep
+  recovery keys and a trusted checkpoint separate from the bucket. Local
+  captures and restored files remain readable. Use a trusted HTTPS endpoint
+  without redirects. The storage client can follow redirects on reads. Native
+  eviction requires explicit `--apply` and removes eligible local files only.
+  Independent storage retention controls are still necessary. See
+  [Push raw history to S3](docs/commands.md#push-raw-history-to-s3).
 - **Hosted raw sync.** `agentsview source raw backfill` and
   `agentsview source raw watch` upload original agent session files to an
   operator-managed server, authenticated with a device credential the operator

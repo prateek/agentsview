@@ -1,4 +1,4 @@
-package main
+package nativeevict
 
 import (
 	"crypto/sha256"
@@ -22,9 +22,9 @@ func nativeDetachFixture(t *testing.T) (string, string, [32]byte) {
 	}
 	path := filepath.Join(root, "session.jsonl")
 	data := []byte("first")
-	require.NoError(t, os.WriteFile(path, data, 0600))
+	require.NoError(t, os.WriteFile(path, data, 0o600))
 	stage := filepath.Join(root, "stage")
-	require.NoError(t, os.Mkdir(stage, 0700))
+	require.NoError(t, os.Mkdir(stage, 0o700))
 	return path, filepath.Join(stage, "saved"), sha256.Sum256(data)
 }
 
@@ -48,7 +48,7 @@ func TestDetachNative(t *testing.T) {
 func TestDetachNativeBusy(t *testing.T) {
 	t.Parallel()
 	path, staged, digest := nativeDetachFixture(t)
-	writer, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0600)
+	writer, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = writer.Close() })
 	action, err := detachNative(t.Context(), path, staged, digest, time.Now().Add(time.Hour), true)
@@ -85,11 +85,11 @@ func TestDetachNativeGuards(t *testing.T) {
 				require.NoError(t, os.Symlink(path, alias))
 				path = alias
 			case "occupied staging":
-				require.NoError(t, os.WriteFile(staged, []byte("other"), 0600))
+				require.NoError(t, os.WriteFile(staged, []byte("other"), 0o600))
 			case "occupied probe":
-				require.NoError(t, os.WriteFile(staged+".probe", []byte("other"), 0600))
+				require.NoError(t, os.WriteFile(staged+".probe", []byte("other"), 0o600))
 			case "untrusted staging":
-				require.NoError(t, os.Chmod(filepath.Dir(staged), 0755))
+				require.NoError(t, os.Chmod(filepath.Dir(staged), 0o755))
 			}
 			action, err := detachNative(t.Context(), path, staged, digest, before, true)
 			require.Error(t, err)
@@ -120,7 +120,7 @@ func TestDetachNativeChangedAfterVerification(t *testing.T) {
 				require.NoError(t, os.Rename(path, path+".old"))
 				want = "first"
 			}
-			require.NoError(t, os.WriteFile(path, []byte(want), 0600))
+			require.NoError(t, os.WriteFile(path, []byte(want), 0o600))
 			old := time.Unix(0, original.Mtim.Nano())
 			require.NoError(t, os.Chtimes(path, old, old))
 			require.ErrorIs(t, src.detach(t.Context(), dst, original, digest), errNativeChanged)
@@ -142,7 +142,7 @@ func TestDetachNativePreservesRecreatedSource(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = unix.Close(dst.dir) })
 	require.NoError(t, os.Rename(path, staged))
-	require.NoError(t, os.WriteFile(path, []byte("replacement"), 0600))
+	require.NoError(t, os.WriteFile(path, []byte("replacement"), 0o600))
 	require.ErrorIs(t, src.restore(dst), errNativeStaged)
 	for name, want := range map[string]string{path: "replacement", staged: "first"} {
 		data, err := os.ReadFile(name)

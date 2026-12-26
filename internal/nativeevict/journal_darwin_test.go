@@ -1,4 +1,4 @@
-package main
+package nativeevict
 
 import (
 	"encoding/json/v2"
@@ -20,12 +20,12 @@ func TestNativeJournal(t *testing.T) {
 			require.NoError(t, err)
 			file := filepath.Join(dir, "session.jsonl")
 			intent := nativeIntent{ID: strings.Repeat("b", 64), Path: file}
-			journal := nativeJournal(filepath.Join(dir, "staging"))
-			require.NoError(t, journal.prepare(ctx, false))
+			journal := Journal(filepath.Join(dir, "staging"))
+			require.NoError(t, journal.Prepare(ctx, false))
 			buf, err := json.Marshal(intent)
 			require.NoError(t, err)
-			require.NoError(t, os.WriteFile(journal.path("intent.json"), buf, 0600))
-			require.NoError(t, os.WriteFile(file, []byte("original"), 0600))
+			require.NoError(t, os.WriteFile(journal.path("intent.json"), buf, 0o600))
+			require.NoError(t, os.WriteFile(file, []byte("original"), 0o600))
 			staged := journal.path("original")
 			if step != "intent" {
 				require.NoError(t, os.Rename(file, staged))
@@ -36,13 +36,13 @@ func TestNativeJournal(t *testing.T) {
 			case "removed":
 				require.NoError(t, os.Remove(staged))
 			case "replaced":
-				require.NoError(t, os.WriteFile(file, []byte("new"), 0600))
+				require.NoError(t, os.WriteFile(file, []byte("new"), 0o600))
 			case "unknown probe":
-				require.NoError(t, os.WriteFile(staged+".probe", []byte("new"), 0600))
+				require.NoError(t, os.WriteFile(staged+".probe", []byte("new"), 0o600))
 			}
-			require.ErrorIs(t, journal.prepare(ctx, false), errNativePending)
+			require.ErrorIs(t, journal.Prepare(ctx, false), errNativePending)
 			if step == "replaced" || step == "unknown probe" {
-				require.Error(t, journal.prepare(ctx, true))
+				require.Error(t, journal.Prepare(ctx, true))
 				data, err := os.ReadFile(staged)
 				require.NoError(t, err)
 				require.Equal(t, "original", string(data))
@@ -55,8 +55,8 @@ func TestNativeJournal(t *testing.T) {
 				require.Equal(t, "new", string(data))
 				return
 			}
-			require.NoError(t, journal.prepare(ctx, true))
-			require.NoError(t, journal.prepare(ctx, true))
+			require.NoError(t, journal.Prepare(ctx, true))
+			require.NoError(t, journal.Prepare(ctx, true))
 			require.NoFileExists(t, journal.path("intent.json"))
 			require.NoFileExists(t, staged)
 			require.NoFileExists(t, staged+".probe")

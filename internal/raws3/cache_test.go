@@ -21,10 +21,10 @@ type cacheFixture struct {
 func newCacheFixture(t *testing.T) cacheFixture {
 	t.Helper()
 	s, root := historyStore(t)
-	return cacheFixture{LocalCache: LocalCache{
+	return cacheFixture{
 		Directory:   filepath.Join(t.TempDir(), "copies"),
-		Destination: "https://example.invalid/synthetic", Reader: s,
-	}, store: s, bucket: root}
+		Destination: "https://example.invalid/synthetic", Reader: s, store: s, bucket: root,
+	}
 }
 
 func (f cacheFixture) install(t *testing.T, name string) (id, data, remoteCompanion string) {
@@ -230,8 +230,8 @@ func TestCacheEvictEncryptedWithRecoveryKey(t *testing.T) {
 	ctx := t.Context()
 	writer, reader, recovery, bucket := encryptedStore(t)
 	f := cacheFixture{
-		LocalCache: LocalCache{Directory: filepath.Join(t.TempDir(), "copies"), Destination: "https://example.invalid/encrypted", Reader: reader},
-		store:      writer, bucket: bucket,
+		Directory: filepath.Join(t.TempDir(), "copies"), Destination: "https://example.invalid/encrypted", Reader: reader,
+		store: writer, bucket: bucket,
 	}
 	id, data, _ := f.install(t, "first")
 	f.Reader = recovery

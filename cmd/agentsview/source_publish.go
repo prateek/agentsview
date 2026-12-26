@@ -17,6 +17,7 @@ func newSourcePublishCommand() *cobra.Command {
 		Use: "publish <id>", Short: "Publish a finished local Claude or Codex transcript to an S3 session source",
 		Long: "Upload one indexed, self-contained local Claude or Codex transcript. End the session and sync it first. " +
 			"The private bucket and its readers receive the full plaintext original. " +
+			"Use a separate bucket from raw archives. First use reserves a marker at the bucket root. " +
 			"An existing object must be byte-identical unless --append verifies a strict extension.",
 		Example: "  agentsview source publish <id> --to s3://example-history/laptop/raw/claude",
 		Args:    cobra.ExactArgs(1), SilenceUsage: true,
@@ -49,6 +50,16 @@ func newSourcePublishCommand() *cobra.Command {
 			}
 			if session == nil {
 				return errors.New("local session not found, supply its full indexed ID")
+			}
+			if session.FilePath == nil {
+				return errors.New("missing indexed file path")
+			}
+			ids, err := database.ListSessionIDsByFilePath(ctx, *session.FilePath, session.Agent)
+			if err != nil {
+				return err
+			}
+			if len(ids) != 1 || ids[0] != session.ID {
+				return errors.New("expected one indexed conversation in the original file")
 			}
 			hash, ok := database.GetSessionFileHash(ctx, session.ID)
 			if !ok || hash == "" {

@@ -33,7 +33,7 @@ func TestRawS3CacheRequiresIndependentReader(t *testing.T) {
 		case http.MethodGet:
 			_, _ = io.WriteString(w, "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>")
 		default:
-			t.Errorf("unexpected %s to verifier endpoint", r.Method)
+			assert.Failf(t, "unexpected verifier request", "method %s", r.Method)
 			w.WriteHeader(http.StatusMethodNotAllowed)
 		}
 	}))

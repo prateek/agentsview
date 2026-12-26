@@ -130,7 +130,7 @@ func TestArchiveModeRejectsRecoveryDrift(t *testing.T) {
 	keys.names[0] ^= 1
 	require.ErrorIs(t, writer.checkMode(ctx, true), errArchiveMode)
 	keys.names[0] ^= 1
-	newIdentity, err := age.GenerateX25519Identity()
+	newIdentity, err := age.GenerateHybridIdentity()
 	require.NoError(t, err)
 	keys.recipients[2] = newIdentity.Recipient()
 	require.ErrorIs(t, writer.checkMode(ctx, true), errArchiveMode)

@@ -65,7 +65,9 @@ func OpenWithKey(ctx context.Context, cfg s3.Config, keyPath, checkpointPath str
 	if err != nil || u == nil || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.ForceQuery {
 		return nil, errors.New("AWS_S3_ENDPOINT must be a bare endpoint URL")
 	}
-	if u.Scheme != "https" && !(cfg.AllowInsecureTransport && u.Scheme == "http" && (u.Hostname() == "127.0.0.1" || u.Hostname() == "::1")) {
+	loopback := u.Hostname() == "127.0.0.1" || u.Hostname() == "::1"
+	allowHTTP := cfg.AllowInsecureTransport && u.Scheme == "http" && loopback
+	if u.Scheme != "https" && !allowHTTP {
 		return nil, errors.New("S3 requires HTTPS except for explicit loopback tests")
 	}
 	cfg.Prefix = Prefix
@@ -206,7 +208,7 @@ func (s *Store) readManifest(ctx context.Context, m objectstore.Metadata) (rawsy
 	if err != nil {
 		return zero, err
 	}
-	return c, checkSize(c.Manifest.Entries)
+	return c, CheckSourceSize(c.Manifest.Entries)
 }
 
 // Catalog validates the complete per-source parent chains. Missing generations
@@ -275,6 +277,17 @@ func (s *Store) history(ctx context.Context, source string) ([]Revision, error) 
 		size := rows.size
 		s.commits = &size
 	}
+	revs, err := s.decodeHistory(ctx, rows, source)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.checkCheckpoint(ctx, revs); err != nil {
+		return nil, err
+	}
+	return revs, nil
+}
+
+func (s *Store) decodeHistory(ctx context.Context, rows catalogRows, source string) ([]Revision, error) {
 	revs := make([]Revision, 0)
 	for _, row := range rows.entries {
 		if s.checkpoint == "" && !strings.HasPrefix(row.Key, source) {
@@ -297,13 +310,12 @@ func (s *Store) history(ctx context.Context, source string) ([]Revision, error) 
 		}
 		revs = append(revs, rev)
 	}
-	if err := s.checkCheckpoint(ctx, revs); err != nil {
-		return nil, err
-	}
 	return revs, nil
 }
 
-func checkSize(entries []rawsync.Entry) error {
+// CheckSourceSize bounds the complete restored source, including companions
+// and reused prefixes, even when only a small suffix needs uploading.
+func CheckSourceSize(entries []rawsync.Entry) error {
 	var total int64
 	for _, entry := range entries {
 		if entry.Length < 0 || entry.Length > MaxObjectBytes-total {
@@ -325,7 +337,7 @@ func (s *Store) CommitManifest(ctx context.Context, m rawsync.Manifest) (rawsync
 	if err != nil {
 		return zero, err
 	}
-	if err := checkSize(c.Manifest.Entries); err != nil {
+	if err := CheckSourceSize(c.Manifest.Entries); err != nil {
 		return zero, err
 	}
 	if err := s.checkMode(ctx, true); err != nil {

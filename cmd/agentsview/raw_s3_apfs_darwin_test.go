@@ -13,7 +13,6 @@ import (
 )
 
 func TestRawS3APFS(t *testing.T) {
-	t.Parallel()
 	base, err := filepath.EvalSymlinks(t.TempDir())
 	require.NoError(t, err)
 	claude := filepath.Join(base, "claude")

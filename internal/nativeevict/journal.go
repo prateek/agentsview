@@ -1,4 +1,4 @@
-package main
+package nativeevict
 
 import (
 	"context"
@@ -18,22 +18,26 @@ import (
 // The writer checkpoint excludes concurrent removers. There can be at
 // most one in-flight rename. Its original name exists only in this private
 // intent. Permanent receipts identify the exact revision without local paths.
-type nativeJournal string
-type nativeIntent struct {
-	ID     string   `json:"manifest_id"`
-	Path   string   `json:"path"`
-	Digest [32]byte `json:"sha256"`
-}
+type (
+	Journal      string
+	nativeIntent struct {
+		ID     string   `json:"manifest_id"`
+		Path   string   `json:"path"`
+		Digest [32]byte `json:"sha256"`
+	}
+)
 
-var errNativeStaged = errors.New("native staging requires recovery")
-var errNativePending = errors.New("interrupted native eviction, use s3-evict-native --recover and inspect s3-native-eviction in the data directory")
+var (
+	errNativeStaged  = errors.New("native staging requires recovery")
+	errNativePending = errors.New("interrupted native eviction, use s3-evict-native --recover and inspect s3-native-eviction in the data directory")
+)
 
-func (j nativeJournal) path(name string) string { return filepath.Join(string(j), name) }
-func (j nativeJournal) prepare(ctx context.Context, recoverOnly bool) error {
+func (j Journal) path(name string) string { return filepath.Join(string(j), name) }
+func (j Journal) Prepare(ctx context.Context, recoverOnly bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := os.Mkdir(string(j), 0700); err != nil && !errors.Is(err, os.ErrExist) {
+	if err := os.Mkdir(string(j), 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
 	if err := safefileio.ValidatePrivateDir(string(j)); err != nil {
@@ -102,7 +106,7 @@ func validNativeID(id string) bool {
 	return err == nil
 }
 
-func (j nativeJournal) empty() error {
+func (j Journal) empty() error {
 	for _, name := range []string{"original", "original.probe"} {
 		if _, err := os.Lstat(j.path(name)); !errors.Is(err, os.ErrNotExist) {
 			return errNativePending
@@ -111,7 +115,7 @@ func (j nativeJournal) empty() error {
 	return nil
 }
 
-func (j nativeJournal) finish(intent nativeIntent, action string) error {
+func (j Journal) finish(intent nativeIntent, action string) error {
 	if err := j.empty(); err != nil {
 		return err
 	}
@@ -137,7 +141,7 @@ func (j nativeJournal) finish(intent nativeIntent, action string) error {
 	return atomicfile.SyncDir(string(j))
 }
 
-func (j nativeJournal) apply(ctx context.Context, c nativeCandidate, digest [32]byte, before time.Time, row *raws3.CacheResult) error {
+func (j Journal) apply(ctx context.Context, c Candidate, digest [32]byte, before time.Time, row *raws3.CacheResult) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}

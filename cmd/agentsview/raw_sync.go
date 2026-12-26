@@ -25,6 +25,7 @@ import (
 	"go.kenn.io/agentsview/internal/rawcapture"
 	"go.kenn.io/agentsview/internal/rawcheckpoint"
 	"go.kenn.io/agentsview/internal/rawclient"
+	"go.kenn.io/agentsview/internal/raws3"
 	"go.kenn.io/agentsview/internal/rawupload"
 	"go.kenn.io/agentsview/internal/rawwatch"
 	syncpkg "go.kenn.io/agentsview/internal/sync"
@@ -184,6 +185,20 @@ func resolveRawSyncConnection(
 	return conn, nil
 }
 
+// Watch and finite backfills use the same destination limits, including for
+// generations already in the checkpoint when the process starts.
+func newRawSyncPipeline(
+	store *rawcheckpoint.Store, client rawupload.Transport, deviceID string, archive bool,
+) (*rawcapture.Capturer, *rawupload.Uploader) {
+	capturer := rawcapture.New(store)
+	uploader := rawupload.New(store, client, deviceID)
+	if archive {
+		capturer.MaxSourceBytes = raws3.MaxObjectBytes
+		uploader.ValidateEntries = raws3.CheckSourceSize
+	}
+	return capturer, uploader
+}
+
 func openRawSyncRuntime(
 	ctx context.Context,
 	appCfg config.Config,
@@ -214,12 +229,11 @@ func openRawSyncRuntime(
 		_ = store.Close()
 		return nil, err
 	}
-	capturer := rawcapture.New(store)
 	var client rawupload.Transport
-	var auditor *rawwatch.Auditor
+	newAuditor := rawwatch.NewAuditor
 	if conn.archive != nil {
 		client = conn.archive.store
-		auditor = rawwatch.NewArchiveAuditor(store, capturer, auditLimit)
+		newAuditor = rawwatch.NewArchiveAuditor
 	} else {
 		client, err = rawclient.NewClient(rawclient.Config{
 			BaseURL: conn.Server, DeviceID: conn.DeviceID, Credential: conn.Credential,
@@ -228,14 +242,10 @@ func openRawSyncRuntime(
 			_ = store.Close()
 			return nil, err
 		}
-		auditor = rawwatch.NewAuditor(store, capturer, auditLimit)
 	}
-	worker := rawwatch.NewWorker(
-		providers,
-		capturer,
-		auditor,
-		rawupload.New(store, client, conn.DeviceID),
-	)
+	capturer, uploader := newRawSyncPipeline(store, client, conn.DeviceID, conn.archive != nil)
+	auditor := newAuditor(store, capturer, auditLimit)
+	worker := rawwatch.NewWorker(providers, capturer, auditor, uploader)
 	return &rawSyncRuntime{
 		store:     store,
 		auditor:   auditor,

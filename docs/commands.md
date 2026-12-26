@@ -485,8 +485,8 @@ Publish a single finished Claude or Codex session to a private
 End the session, run `agentsview source sync --rescan`, and use its full local ID.
 
 ```bash
-agentsview source publish "$SESSION_ID" --to s3://example-history/laptop/raw/claude --json
-agentsview source publish "$CODEX_ID" --to s3://example-history/laptop/raw/codex --json
+agentsview source publish "$SESSION_ID" --to s3://example-native/laptop/raw/claude --json
+agentsview source publish "$CODEX_ID" --to s3://example-native/laptop/raw/codex --json
 ```
 
 The bucket and its readers receive the **plaintext original**, including any
@@ -495,11 +495,20 @@ the documented S3 environment credentials with read and write access. Use
 HTTPS except for local loopback tests. The bucket must support conditional
 writes. Configured read roots never trigger uploads.
 
+Use a dedicated bucket for native publication. Grant `ListBucket` for the
+`agentsview-raw-` prefix and grant read and conditional create access to
+the root marker `agentsview-raw-mode-v1`. The first publication attempt
+reserves this bucket for native transcripts, even if the upload later fails.
+Keep the marker out of lifecycle rules. An unreadable marker, incomplete
+listing or raw archive objects block publication.
+
 The command checks the original against its indexed hash. Stop and
 resync if the original changes. Use regular files under configured local
 roots. The following standalone formats are supported.
 
-- Claude uses `<project>/<uuid>.jsonl` with no companion directory.
+- Claude uses `<project>/<uuid>.jsonl` with one message chain, matching
+  native session and message IDs, and no companion directory. A branch
+  in the same file prevents publishing even if you select only its parent.
 - Codex uses an uncompressed `YYYY/MM/DD/rollout-*.jsonl` with a matching
   timestamp and thread ID. Use the full `codex:<uuid>` session ID. Paged
   history, forks, subagents and rollouts with structured sources are
@@ -603,7 +612,8 @@ transcripts, paths and metadata. For a private encrypted archive, follow
 Keep the writer's data directory and checkpoint across runs. Use a separate
 data directory when switching away from an existing hosted raw-sync setup.
 
-Set `AWS_S3_ENDPOINT` to the bare HTTPS endpoint, `AWS_REGION` to the
+Set `AWS_S3_ENDPOINT` to a trusted, direct HTTPS endpoint without redirects,
+`AWS_REGION` to the
 provider's region and supply `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`
 and, for temporary credentials, `AWS_SESSION_TOKEN` through the environment.
 Use a store supporting conditional creates and consistent list and get
@@ -633,7 +643,9 @@ different versions of a shared file or damaged bytes stop the restore.
 The archive leaves old generations in place when local files disappear.
 Individual sources may have been captured at different times.
 
-Each generation is limited to 512 MiB. Catalog scans read up to 100,000
+Each source generation must fit within 512 MiB including companions and
+unchanged prefixes. An oversized source is rejected before queueing. After
+reducing it, retry the capture. Catalog scans read up to 100,000
 commits and 128 MiB of commit data. Writers refuse new records that would
 exceed either limit. The snapshot index has the same separate limits.
 To continue with a new archive, use a fresh bucket and a new writer data
@@ -677,7 +689,9 @@ separately and refresh the reader's copy after uploads. With it enabled,
 each commit checks the full catalog. A missing or invalid pin stops recovery.
 Without a current pin, a complete but older history can go undetected.
 
-The encrypted layout uses age for content and metadata and Ed25519 to sign
+New keys use age hybrid identities. Existing age X25519 key sets still
+work with their original buckets. The encrypted layout uses age for
+content and metadata and Ed25519 to sign
 each manifest with its bucket and generation slot. Opaque names hide paths
 and digests. Sizes, timing, repeated objects and revision counts remain
 visible. Local captures, restored files and listing output contain plaintext.
@@ -806,8 +820,11 @@ Use the original archive endpoint and bucket. Set the reader or recovery
 key for an encrypted archive. For each selected transcript, the command
 checks the writer's acknowledged head against the archive, reconstructs that
 revision in temporary storage and compares its bytes with the local file.
-Multi-file sources, shared dependencies, forks and unsupported layouts
-stay on disk. An incomplete discovery stops the operation.
+Peer-owned sources, incomplete identities, multi-file sessions, shared
+dependencies, branches and unsupported layouts stay on disk. Claude
+requires a matching session UUID and a single chain of native message IDs.
+Codex requires a single dated rollout with matching session metadata.
+An incomplete discovery stops the operation.
 
 Start with a preview. Protect specific current revisions with repeated
 `--keep` flags. The default minimum age is 720 hours. A restored file
@@ -840,7 +857,8 @@ may still contain session text.
 
 After interruption, stop all writers and run
 `agentsview source raw s3-evict-native --recover` on that Mac.
-Recovery operates locally. It puts a detached original back when its name
+Recovery works offline even if the writer checkpoint is damaged or missing.
+It puts a detached original back when its name
 is free. If the name is occupied, preserve both files and inspect
 `s3-native-eviction/original` and `intent.json` in the data directory.
 If removal already completed, use the recorded manifest ID with
