@@ -22,6 +22,11 @@ var deferredPartialIndexSpecs = []struct {
 }{
 	{"idx_sessions_source_freshness", sourceFreshnessIndexSQL},
 	{
+		"idx_sessions_capture_deleted",
+		`CREATE INDEX IF NOT EXISTS idx_sessions_capture_deleted
+		 ON sessions(id) WHERE deleted_at IS NOT NULL`,
+	},
+	{
 		"idx_messages_direct_skills",
 		`CREATE INDEX IF NOT EXISTS idx_messages_direct_skills
  ON messages(session_id) WHERE direct_skills <> ''`,

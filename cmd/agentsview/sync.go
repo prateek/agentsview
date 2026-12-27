@@ -1003,10 +1003,10 @@ func coordinateLocalSync(
 	prepare func() (sync.RebuildOptions, sync.RebuildCleanup, error),
 	work func(forceFull, rebuilt bool) error,
 ) (didResync bool, stats sync.SyncStats, err error) {
-	if err := s3reader.ValidateRoots(ctx, appCfg); err != nil {
-		return false, stats, err
-	}
 	didResync = full || database.NeedsResync()
+	if err := s3reader.ValidateRoots(ctx, appCfg); err != nil {
+		return didResync, stats, err
+	}
 	for _, def := range parser.Registry {
 		if !appCfg.IsUserConfigured(def.Type) {
 			continue

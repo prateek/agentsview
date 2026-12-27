@@ -285,9 +285,6 @@ CREATE INDEX IF NOT EXISTS idx_sessions_parent
     ON sessions(parent_session_id)
     WHERE parent_session_id IS NOT NULL;
 
-CREATE INDEX IF NOT EXISTS idx_sessions_capture_deleted
-    ON sessions(id) WHERE deleted_at IS NOT NULL;
-
 CREATE INDEX IF NOT EXISTS idx_sessions_file_path
     ON sessions(file_path)
     WHERE file_path IS NOT NULL;
