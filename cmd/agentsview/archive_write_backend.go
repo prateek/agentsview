@@ -648,6 +648,9 @@ func (b *localArchiveWriteBackend) ReplicaPush(
 	if err := b.database.RequireSourceSync(ctx); err != nil {
 		return storage.PushResult{}, err
 	}
+	if err := archivepush.CheckReplicaSource(ctx, b.appCfg, b.database); err != nil {
+		return storage.PushResult{}, err
+	}
 	var embedder *replicaEmbedder
 	if cfg.Embed {
 		var err error
@@ -931,6 +934,9 @@ func (b *localArchiveWriteBackend) startWatchEngine(
 	ctx context.Context, emitter syncpkg.Emitter,
 ) (*syncpkg.Engine, error) {
 	if err := b.database.RequireSourceSync(ctx); err != nil {
+		return nil, err
+	}
+	if err := archivepush.CheckReplicaSource(ctx, b.appCfg, b.database); err != nil {
 		return nil, err
 	}
 	for _, def := range parser.Registry {

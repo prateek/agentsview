@@ -43,6 +43,7 @@ type Store struct {
 	mode       objectBackend
 	keys       *archiveKeys
 	checkpoint string
+	readOnly   bool
 	commitMu   sync.Mutex
 	commits    *catalogSize // protected by commitMu, invalidated on uncertain writes
 	id         rawsync.AuthIdentity
@@ -58,6 +59,23 @@ func Open(ctx context.Context, cfg s3.Config) (*Store, error) {
 
 // OpenWithKey uses an independent encrypted namespace when keyPath is set.
 func OpenWithKey(ctx context.Context, cfg s3.Config, keyPath, checkpointPath string) (*Store, error) {
+	return openStore(ctx, cfg, keyPath, checkpointPath, false)
+}
+
+// OpenReader disables publication even if the storage account has write
+// permissions. Its binding names the endpoint, bucket and mode marker. For
+// encrypted archives the marker authenticates the writer's public key and
+// the full recipient set, independent of the supplied reader identity.
+func OpenReader(ctx context.Context, cfg s3.Config, keyPath, checkpointPath string) (*Store, string, error) {
+	store, err := openStore(ctx, cfg, keyPath, checkpointPath, true)
+	if err != nil {
+		return nil, "", err
+	}
+	binding := sha256.Sum256(fmt.Appendf(nil, "%s\x00%s\x00%s", cfg.Endpoint, cfg.Bucket, store.modeValue()))
+	return store, hex.EncodeToString(binding[:]), nil
+}
+
+func openStore(ctx context.Context, cfg s3.Config, keyPath, checkpointPath string, readOnly bool) (*Store, error) {
 	if !bucketRE.MatchString(cfg.Bucket) {
 		return nil, errors.New("invalid S3 bucket name (use lowercase letters, digits and hyphens)")
 	}
@@ -76,6 +94,9 @@ func OpenWithKey(ctx context.Context, cfg s3.Config, keyPath, checkpointPath str
 		keys, err = readKeys(ctx, keyPath)
 		if err != nil {
 			return nil, err
+		}
+		if readOnly && len(keys.signer) != 0 {
+			return nil, errors.New("S3 reader requires a reader or recovery key, not a writer key")
 		}
 		cfg.Prefix = EncryptedPrefix
 	} else if checkpointPath != "" {
@@ -97,7 +118,7 @@ func OpenWithKey(ctx context.Context, cfg s3.Config, keyPath, checkpointPath str
 	if err != nil {
 		return nil, err
 	}
-	store := &Store{objects: client, mode: mode, id: id, keys: keys, checkpoint: checkpointPath}
+	store := &Store{objects: client, mode: mode, id: id, keys: keys, checkpoint: checkpointPath, readOnly: readOnly}
 	if err := store.checkMode(ctx, false); err != nil {
 		return nil, err
 	}
@@ -188,9 +209,12 @@ type Revision struct {
 	Manifest   rawsync.Manifest `json:"manifest"`
 }
 
-func sourcePrefix(m rawsync.Manifest) string {
-	return fmt.Sprintf("commits/%x/", sha256.Sum256([]byte(string(m.Provider)+"\x00"+m.ConfiguredRootID+"\x00"+m.SourceKey)))
+// SourceID is the stable per-source key shared by writer slots and reader progress.
+func SourceID(m rawsync.Manifest) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(string(m.Provider)+"\x00"+m.ConfiguredRootID+"\x00"+m.SourceKey)))
 }
+
+func sourcePrefix(m rawsync.Manifest) string { return "commits/" + SourceID(m) + "/" }
 
 func slot(m rawsync.Manifest, n int64) string { return fmt.Sprintf("%s%020d", sourcePrefix(m), n) }
 

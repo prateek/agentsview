@@ -64,6 +64,9 @@ func copyAttachedArchiveStateTx(ctx context.Context, tx *sql.Tx) error {
 		return err
 	}
 	for _, item := range []struct{ table, columns string }{
+		{"s3_readers", "machine,binding"},
+		{"s3_reader_sources", "machine,source,observed_id,generation,indexed_id,target"},
+		{"s3_reader_sessions", "session_id,machine,source"},
 		{"archive_attachments", "repository_id,snapshot_id,archive_id,target,pending_count"},
 		{"archive_source_bindings", "archive_id,device_id,root_id,source_key,manifest_id"},
 		{"archive_attachment_sources", "repository_id,snapshot_id,archive_id,device_id,root_id,source_key,target,completed_target,last_error"},
@@ -87,7 +90,8 @@ func copyAttachedArchiveStateTx(ctx context.Context, tx *sql.Tx) error {
 }
 
 func (d *DB) AttachedArchiveIDPrefixes(ctx context.Context) ([]string, error) {
-	rows, err := d.getReader().QueryContext(ctx, `SELECT device_id FROM archive_source_bindings GROUP BY device_id ORDER BY device_id`)
+	rows, err := d.getReader().QueryContext(ctx, `SELECT device_id FROM archive_source_bindings
+        UNION SELECT machine FROM s3_readers ORDER BY device_id`)
 	if err != nil {
 		return nil, err
 	}

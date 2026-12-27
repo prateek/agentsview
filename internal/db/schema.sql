@@ -1909,6 +1909,26 @@ CREATE TABLE IF NOT EXISTS archive_session_provenance (
 CREATE INDEX IF NOT EXISTS idx_archive_session_source
     ON archive_session_provenance(archive_id,device_id,root_id,source_key);
 
+-- Following a writer is independent of pinned archive attachments. Observation
+-- survives a failed parse; only publication advances the indexed revision.
+CREATE TABLE IF NOT EXISTS s3_readers (
+    machine TEXT PRIMARY KEY, binding TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS s3_reader_sources (
+    machine TEXT NOT NULL REFERENCES s3_readers(machine), source TEXT NOT NULL,
+    observed_id TEXT NOT NULL, generation INTEGER NOT NULL,
+    indexed_id TEXT NOT NULL DEFAULT '', target TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY(machine,source)
+);
+-- Reserve IDs across permanent deletion and before a full rebuild copies rows.
+CREATE TABLE IF NOT EXISTS s3_reader_sessions (
+    session_id TEXT PRIMARY KEY, machine TEXT NOT NULL, source TEXT NOT NULL,
+    FOREIGN KEY(machine,source) REFERENCES s3_reader_sources(machine,source)
+);
+
+CREATE INDEX IF NOT EXISTS idx_s3_reader_sessions_source
+    ON s3_reader_sessions(machine,source,session_id);
+
 -- Transcript evidence survives permanent session deletion.
 CREATE TABLE IF NOT EXISTS commit_links (
     session_id TEXT NOT NULL,

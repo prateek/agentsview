@@ -1473,6 +1473,8 @@ type Config struct {
 	RemoteHosts []RemoteHost `json:"-" toml:"-"`
 	// ArchiveSources is file-only configuration, never exposed by settings APIs.
 	ArchiveSources []ArchiveSource `json:"-" toml:"-"`
+	// S3Readers contains file-only subscriptions to versioned S3 archives.
+	S3Readers []S3Reader `json:"-" toml:"-"`
 
 	// HostExplicit is true when the user passed --host on the CLI.
 	// Used to prevent auto-bind to 0.0.0.0 when the user
@@ -2325,6 +2327,7 @@ func (c *Config) applyConfigTOML(data string) error {
 		BackgroundSyncInterval         time.Duration          `toml:"background_sync_interval"`
 		RemoteHosts                    []RemoteHost           `toml:"remote_hosts"`
 		ArchiveSources                 []ArchiveSource        `toml:"archive_sources"`
+		S3Readers                      []S3Reader             `toml:"s3_readers"`
 		SessionSources                 []sessionSourceConfig  `toml:"session_sources"`
 		WorktreeMappings               []worktree.Rule        `toml:"worktree_mappings"`
 		ModelAliases                   map[string]string      `toml:"model_aliases"`
@@ -2343,6 +2346,8 @@ func (c *Config) applyConfigTOML(data string) error {
 			continue
 		}
 		switch key[0] {
+		case "s3_readers":
+			return fmt.Errorf("unknown S3 reader setting %s", key.String())
 		case "archive_sources":
 			return fmt.Errorf("unknown archive source setting %s", key.String())
 		case "worktree_mappings":
@@ -2788,7 +2793,8 @@ func (c *Config) applyConfigTOML(data string) error {
 	if err := c.applyAgentDirectories(raw["agents"]); err != nil {
 		return err
 	}
-	return nil
+	c.S3Readers = file.S3Readers
+	return c.normalizeS3Readers()
 }
 
 // ConfiguredAgentHomes returns the alternate home directories configured

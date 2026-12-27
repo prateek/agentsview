@@ -14,6 +14,15 @@ func (d *DB) checkArchiveSessionProvenanceTx(ctx context.Context, tx *sql.Tx, wr
 		return err
 	}
 	p := write.ArchiveProvenance
+	if strings.Contains(write.Session.ID, "~") && write.s3Source == "" {
+		var reserved bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM s3_reader_sessions WHERE session_id=?)`, write.Session.ID).Scan(&reserved); err != nil {
+			return err
+		}
+		if reserved {
+			return fmt.Errorf("%w: session belongs to an S3 reader", ErrArchiveSourceConflict)
+		}
+	}
 	if owners := d.archiveRebuildProvenance.Load(); owners != nil {
 		if stored, ok := (*owners)[write.Session.ID]; ok {
 			if p == nil {

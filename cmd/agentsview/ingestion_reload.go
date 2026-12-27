@@ -18,6 +18,7 @@ import (
 	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/db"
 	"go.kenn.io/agentsview/internal/parser"
+	"go.kenn.io/agentsview/internal/s3reader"
 	"go.kenn.io/agentsview/internal/server"
 	agentsync "go.kenn.io/agentsview/internal/sync"
 )
@@ -726,10 +727,20 @@ func (d *daemonIngestion) fullPassCovers(ctx context.Context, changedAt time.Tim
 		!d.engine.LastSyncFinishedAt(ctx).Before(started)
 }
 
+// Archive subscriptions belong to the running scheduler. Changing them
+// requires a restart, even when changing provider roots at the same time.
+func (d *daemonIngestion) loadProviders() (config.Config, error) {
+	next, err := d.load()
+	if err != nil {
+		return config.Config{}, err
+	}
+	return s3reader.ReloadProviders(d.Config(), next)
+}
+
 // ReloadProviders validates saved settings now and applies the latest settings
 // in the background, so a save does not wait for a sync.
 func (d *daemonIngestion) ReloadProviders(context.Context) (config.Config, error) {
-	cfg, err := d.load()
+	cfg, err := d.loadProviders()
 	if err != nil {
 		return config.Config{}, err
 	}
@@ -770,7 +781,7 @@ func (d *daemonIngestion) applySaved() {
 	if d.ctx.Err() != nil {
 		return
 	}
-	next, err := d.load()
+	next, err := d.loadProviders()
 	if err != nil {
 		log.Printf("reload session provider settings: %v", err)
 		return

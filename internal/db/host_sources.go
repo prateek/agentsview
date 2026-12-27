@@ -57,6 +57,7 @@ func (db *DB) ClearHostSources(ctx context.Context) error {
 			`DELETE FROM session_project_identity_snapshots`, `DELETE FROM repository_project_names`,
 			`DELETE FROM worktree_project_mapping_changes`, `DELETE FROM project_identity_observation_changes`,
 			`DELETE FROM session_project_identity_snapshot_changes`,
+			`DELETE FROM s3_reader_sessions`, `DELETE FROM s3_reader_sources`, `DELETE FROM s3_readers`,
 			`DELETE FROM archive_session_provenance`, `DELETE FROM archive_attachment_sources`,
 			`DELETE FROM archive_source_bindings`, `DELETE FROM archive_attachments`,
 			`DELETE FROM raw_archive_sessions`, `DELETE FROM raw_archive_root_aliases`,

@@ -1798,6 +1798,7 @@ func (db *DB) EmptyPlaceholderSessionIDs(ctx context.Context, ids []string) ([]s
 			WHERE id = ?
 			  AND `+emptyPlaceholderSessionPredicateSQL+`
 			  AND NOT EXISTS (SELECT 1 FROM archive_session_provenance asp WHERE asp.session_id = sessions.id)
+              AND NOT EXISTS (SELECT 1 FROM s3_reader_sessions r WHERE r.session_id = sessions.id)
 			  AND NOT EXISTS (SELECT 1 FROM session_push_receipts spr WHERE spr.session_id = sessions.id)`,
 			id,
 		).Scan(&matched)

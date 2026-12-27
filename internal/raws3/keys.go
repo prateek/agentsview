@@ -166,5 +166,5 @@ func parseRecipients[R archiveRecipient](cfg keyFile, self string, parse func(st
 	return recipients, nil
 }
 
-// ReadOnly reports a reader or recovery key. Plaintext buckets rely on IAM.
-func (s *Store) ReadOnly() bool { return s.keys != nil && s.keys.signer == nil }
+// ReadOnly reports whether this store refuses publication.
+func (s *Store) ReadOnly() bool { return s.readOnly || (s.keys != nil && s.keys.signer == nil) }

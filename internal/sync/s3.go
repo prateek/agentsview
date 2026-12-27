@@ -41,7 +41,9 @@ func applyIDPrefixToIDs(prefix string, ids []string) []string {
 	return prefixed
 }
 
-func applyIDPrefixToParsedResult(
+// ApplyIDPrefixToParsedResult qualifies a remote session and its references
+// together before message, tool and usage rows are derived.
+func ApplyIDPrefixToParsedResult(
 	prefix string, result *parser.ParseResult,
 ) {
 	if prefix == "" {
@@ -433,7 +435,7 @@ func (e *Engine) processS3Session(
 	}
 	// Persist object metadata instead of transient materialization metadata.
 	for i := range res.results {
-		applyIDPrefixToParsedResult(idPrefix, &res.results[i])
+		ApplyIDPrefixToParsedResult(idPrefix, &res.results[i])
 		res.results[i].Session.File.Size = sourceInfo.Size()
 		res.results[i].Session.File.Mtime = sourceInfo.ModTime().UnixNano()
 		if sourceFingerprint != "" {

@@ -588,9 +588,6 @@ func codexArchived(root, relative string) bool {
 }
 
 func installCodex(ctx context.Context, cwd, source, thread string, pages []codexPage) (Result, error) {
-	if len(pages) == 0 {
-		return Result{}, errors.New("native Codex lineage is unavailable")
-	}
 	root, err := capture.ProducerRoot(capture.ProviderCodex, "")
 	if err != nil {
 		return Result{}, err
@@ -601,6 +598,13 @@ func installCodex(ctx context.Context, cwd, source, thread string, pages []codex
 	var home string
 	if os.Getenv("CODEX_HOME") != "" {
 		home = filepath.Dir(root)
+	}
+	return installCodexAt(ctx, cwd, source, thread, pages, root, home)
+}
+
+func installCodexAt(ctx context.Context, cwd, source, thread string, pages []codexPage, root, home string) (Result, error) {
+	if len(pages) == 0 {
+		return Result{}, errors.New("native Codex lineage is unavailable")
 	}
 	command := codexResumeCommand(thread, cwd, home, runtime.GOOS == "windows")
 	files := make([]installFile, 0, len(pages))

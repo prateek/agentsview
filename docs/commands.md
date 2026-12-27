@@ -478,61 +478,6 @@ behavior, failure codes, and a complete GitHub Actions job.
 
 ______________________________________________________________________
 
-### `agentsview source publish`
-
-Publish a single finished Claude or Codex session to a private
-[S3-compatible session source](/docs/configuration/#s3-compatible-session-sources).
-End the session, run `agentsview source sync --rescan`, and use its full local ID.
-
-```bash
-agentsview source publish "$SESSION_ID" --to s3://example-native/laptop/raw/claude --json
-agentsview source publish "$CODEX_ID" --to s3://example-native/laptop/raw/codex --json
-```
-
-The bucket and its readers receive the **plaintext original**, including any
-secrets in it. Use a separate machine label for each writing home and supply
-the documented S3 environment credentials with read and write access. Use
-HTTPS except for local loopback tests. The bucket must support conditional
-writes. Configured read roots never trigger uploads.
-
-Use a dedicated bucket for native publication. Grant `ListBucket` for the
-`agentsview-raw-` prefix and grant read and conditional create access to
-the root marker `agentsview-raw-mode-v1`. The first publication attempt
-reserves this bucket for native transcripts, even if the upload later fails.
-Keep the marker out of lifecycle rules. An unreadable marker, incomplete
-listing or raw archive objects block publication.
-
-The command checks the original against its indexed hash. Stop and
-resync if the original changes. Use regular files under configured local
-roots. The following standalone formats are supported.
-
-- Claude uses `<project>/<uuid>.jsonl` with one message chain, matching
-  native session and message IDs, and no companion directory. A branch
-  in the same file prevents publishing even if you select only its parent.
-- Codex uses an uncompressed `YYYY/MM/DD/rollout-*.jsonl` with a matching
-  timestamp and thread ID and no compressed sibling. Use the full
-  `codex:<uuid>` session ID. Paged history, forks, subagents and rollouts
-  with structured sources are unsupported. The shared session index stays
-  on the sender.
-
-The command reads the object back before reporting `created` or `unchanged`.
-JSON output includes the exact URI and SHA-256 digest of the verified bytes.
-The first write requires an unused key. A retry verifies the existing bytes.
-A different object causes a conflict and stays in place. No local files are
-removed. On the receiver, add the destination root to the corresponding
-agent's `dirs` and run `agentsview source sync --rescan`.
-
-After continuing the same session, sync it locally and repeat the publication
-with `--append`. This option requires an existing object. AgentsView checks
-that the remote bytes end at a line boundary and exactly match the beginning
-of the local transcript. It replaces the **whole object** only if the ETag
-still matches that read. A successful replacement reports `updated`. The
-key holds only the latest transcript. Keep separate backups for history.
-
-A shorter, rewritten or divergent local file cannot replace the stored one.
-If another writer races the update or verification fails, check the current
-object before retrying. A failed verification can follow a successful write.
-
 <a id="agentsview-raw-sync"></a>
 
 ### `agentsview source raw`
@@ -654,7 +599,6 @@ directory. Keep independent backups. Conditional
 creation prevents this writer replacing an accepted revision. Storage
 administrators, credentials with overwrite or delete rights and lifecycle
 rules can still remove history. Use separate storage retention controls.
-The native `source publish` command writes a different layout for search.
 
 #### Encrypt a new S3 archive
 
@@ -699,10 +643,11 @@ visible. Local captures, restored files and listing output contain plaintext.
 
 Protect the bucket's `agentsview-raw-mode-v1` marker from replacement and
 deletion. The raw archive commands check it before writing, rejecting a
-mode or key change. Keep other clients and the plaintext `source publish`
-command out of this bucket. For a key change, create a new bucket and key
-set. Keep earlier keys available for earlier revisions. There is no automatic
-migration of plaintext copies or revocation of keys for existing ciphertext.
+mode or key change. Buckets reserved for native transcripts by older
+versions remain incompatible. For a key change, create a new bucket and
+key set. Keep earlier keys available for earlier revisions. There is no
+automatic migration of plaintext copies or revocation of keys for existing
+ciphertext.
 
 #### Push changes automatically and recover a complete set
 
@@ -760,6 +705,62 @@ the bucket. The optional signed checkpoint pins source history only. The
 snapshot listing reports recorded inventories and restore checks their
 contents. A later snapshot can omit a removed local source. Earlier
 snapshots and the default restore still retain the archived copy.
+
+#### Search a versioned S3 archive
+
+On the receiving machine, [configure a reader](/docs/configuration/#following-versioned-s3-archives)
+and start the daemon. Claude Code and Codex sessions appear alongside local
+history. A reader named `laptop` adds `laptop~` to session IDs so a local
+session with the same native ID stays separate. The writing machine can be
+offline once it has uploaded the revision.
+
+```bash
+agentsview session search "release notes" --json
+agentsview source raw s3-status
+```
+
+Status reads SQLite without contacting the bucket. Look under the reader
+name for a source whose `sessions` contains the full ID from search.
+`observed.manifest_id` identifies the newest verified catalog entry.
+`indexed` identifies the revision available in search. A missing file,
+incomplete parse or identity conflict leaves the previous search results
+in place. An empty `indexed` means no revision has succeeded yet. A matching
+pair tells you what completed at the last observation. It cannot tell you
+whether the bucket has changed since.
+
+For a manual pass, stop the local daemon and run
+`agentsview source raw s3-refresh`. This requires the local writer lock.
+It prints counts by reader and returns an error if a refresh failed.
+Other sources can still make progress. The next pass retries unfinished
+work. An unchanged source needs no transcript download unless its parser
+or content settings changed.
+
+To resume, set `id` to the full session ID and `manifest` to its `indexed`
+value. Use an existing local checkout.
+
+```bash
+agentsview session materialize "$id" --cwd ./checkout \
+  --expected-manifest "$manifest"
+```
+
+This fetches the exact indexed files, installs them in a separate agent
+home under `<data-dir>/s3-materialized/<reader>/<manifest-id>/` and prints
+a native resume command. Inspect it before running it. You need bucket
+access and any decryption key for this step. Search remains available
+offline. A Claude session needs a native UUID. Archive-only Claude forks
+cannot be installed.
+
+If the indexed version changed after selection, the command fails.
+Omit `--expected-manifest` to use the revision indexed when the command
+starts. Neither form substitutes a newer upload or another machine's
+copy. To recover an older revision to a new directory, use
+[`s3-restore --manifest`](#push-raw-history-to-s3) with the recovery
+environment variables. That command uses its own credentials.
+
+The standalone `source publish` command has been removed. For ongoing
+publication use [raw history](#push-raw-history-to-s3) in a fresh bucket.
+Existing [native S3 roots](/docs/configuration/#s3-compatible-session-sources)
+remain readable. There is no automatic conversion between layouts.
 
 #### Keep and evict read-only S3 copies
 
@@ -2925,7 +2926,9 @@ parser upgrade. It reads the current source file.
 transcript with its native companions, a Pi transcript, or a Codex thread with
 its history for an existing local checkout, then prints a resume command. It
 reads the local archive without starting a daemon and finds originals in
-configured local roots, remote mirrors, or configured S3 roots. Claude and
+configured local roots, remote mirrors, or configured S3 roots. For a
+[versioned S3 archive](#search-a-versioned-s3-archive), the indexed revision
+determines the source and `--expected-manifest` pins a selection. Claude and
 Codex also support configured archive snapshots (`[[archive_sources]]` with
 `snapshot` and `repository`), the local retained archive, and configured
 directory attachments that own the session; Pi has no retained captures and
