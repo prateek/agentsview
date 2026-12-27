@@ -3,6 +3,7 @@ package s3reader
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -11,6 +12,8 @@ import (
 	"go.kenn.io/agentsview/internal/raws3"
 	"go.kenn.io/kit/objectstore/s3"
 )
+
+var errCredentials = errors.New("missing S3 credentials")
 
 // Open returns a read-only store and a stable destination binding. Catalog
 // checks the optional signed checkpoint against the complete remote history.
@@ -21,8 +24,8 @@ func Open(ctx context.Context, cfg config.S3Reader) (*raws3.Store, string, error
 	}
 	id, secret, token := r.Credentials()
 	if id == "" || secret == "" {
-		return nil, "", fmt.Errorf("set %sAWS_ACCESS_KEY_ID and %sAWS_SECRET_ACCESS_KEY for S3 reader %q",
-			r.CredentialsPrefix, r.CredentialsPrefix, r.Name)
+		return nil, "", fmt.Errorf("%w: set %sAWS_ACCESS_KEY_ID and %sAWS_SECRET_ACCESS_KEY for S3 reader %q",
+			errCredentials, r.CredentialsPrefix, r.CredentialsPrefix, r.Name)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()

@@ -24,6 +24,7 @@ import (
 	"go.kenn.io/agentsview/internal/rawarchive"
 	"go.kenn.io/agentsview/internal/rawcapture"
 	"go.kenn.io/agentsview/internal/rawcheckpoint"
+	"go.kenn.io/agentsview/internal/rawselection"
 	"go.kenn.io/agentsview/internal/rawwatch"
 	"go.kenn.io/agentsview/internal/server"
 	"go.kenn.io/agentsview/internal/service"
@@ -515,7 +516,7 @@ func TestArchiveSourceDirectSyncAndWorkerRebuild(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 4, stats.Synced, "the command result includes attached history")
 	// The actual raw capture audit queues only the three local sources.
-	providers, _, err := rawSyncProvidersAndRoots(t.Context(), cfg)
+	providers, _, err := rawselection.Watch(t.Context(), cfg)
 	require.NoError(t, err)
 	checkpoint, err := rawcheckpoint.Open(t.Context(), filepath.Join(t.TempDir(), "checkpoint.db"))
 	require.NoError(t, err)

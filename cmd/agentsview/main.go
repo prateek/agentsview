@@ -202,7 +202,7 @@ func runServe(ctx context.Context, cfg config.Config, opts serveOptions, restart
 	start := time.Now()
 	applyServeMemoryLimit(debug.SetMemoryLimit)
 
-	if err := s3reader.ValidateRoots(cfg); err != nil {
+	if err := s3reader.ValidateRoots(ctx, cfg); err != nil {
 		return err
 	}
 	if err := validateServeConfig(cfg); err != nil {
@@ -658,7 +658,7 @@ func runServe(ctx context.Context, cfg config.Config, opts serveOptions, restart
 		jobs = append(jobs, conversationPruneJob(database, idleTracker), launchParentJob(cfg.DataDir, database, emitter, idleTracker))
 		if engine != nil && ingestion != nil && !cfg.NoSync && !archiveOnly {
 			if len(cfg.S3Readers) != 0 {
-				jobs = append(jobs, s3reader.Job(ingestion, database, engine, emitter, idleTracker.BeginWork))
+				jobs = append(jobs, s3reader.Jobs(ingestion, database, engine, emitter, idleTracker.BeginWork)...)
 			}
 			jobs = append(jobs,
 				codexRetryLogJob(engine, idleTracker, ingestion.Active),

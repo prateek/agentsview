@@ -188,6 +188,8 @@ var dataVersionScopes = map[int][]parser.AgentType{
 	275: {parser.AgentPi, parser.AgentOMP, parser.AgentOMO, parser.AgentStepCode, parser.AgentDirectAPI, parser.AgentPrimeAgent},
 	276: {parser.AgentCopilot, parser.AgentVSCodeCopilot, parser.AgentPositron, parser.AgentWindsurf},
 	277: {}, // Restore Claude fast pricing from stored usage at open.
+
+	s3ReaderDataVersion: {}, // S3 ownership needs no source reparse.
 }
 
 // dataVersionSessionScopes optionally narrows a scoped version to sessions

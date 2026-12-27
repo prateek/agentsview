@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json/v2"
 	"errors"
 	"os"
@@ -44,7 +45,8 @@ func newRawS3EvictNative() *cobra.Command {
 		if !recoverOnly && (bucket == "" || len(providers) == 0 || policy.OlderThan <= 0 || flags.Changed("manifest") && manifest == "") {
 			return errors.New("provide --s3-bucket, --provider, a positive age and a nonempty selection")
 		}
-		ctx := cmd.Context()
+		ctx, stop := rawS3Context(cmd.Context())
+		defer stop()
 		cfg, err := config.LoadReadOnlyFor(config.ScopeLocal)
 		if err != nil {
 			return err
@@ -77,17 +79,22 @@ func newRawS3EvictNative() *cobra.Command {
 		if err != nil {
 			return errors.New("missing original raw writer checkpoint")
 		}
-		if err := errors.Join(checkpoint.CheckDestination(ctx, dest), checkpoint.Close()); err != nil {
+		defer checkpoint.Close()
+		if err := checkpoint.CheckDestination(ctx, dest); err != nil {
 			return err
 		}
 		revs, err := store.Catalog(ctx)
 		if err != nil {
 			return err
 		}
-		scan := func() ([]nativeCandidate, error) {
-			return selectNativeFiles(ctx, cfg, providers, store.Identity().DeviceID, revs)
+		selector, err := nativeevict.NewSelector(ctx, checkpoint, store.Identity().DeviceID, revs)
+		if err != nil {
+			return err
 		}
-		candidates, err := scan()
+		scan := func(ctx context.Context, target string) ([]nativeCandidate, error) {
+			return selectNativeFiles(ctx, cfg, providers, selector, target)
+		}
+		candidates, err := scan(ctx, "")
 		if err != nil {
 			return err
 		}

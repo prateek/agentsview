@@ -198,3 +198,60 @@ func TestTriggersSerializeAndStop(t *testing.T) {
 		assert.ErrorIs(t, s.TriggerNow("vendor"), context.Canceled)
 	})
 }
+
+func TestDeferredRetryKeepsFailureUntilAdmitted(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		var calls atomic.Int32
+		s := startTestScheduler(t, Job{
+			Name: "archive", Interval: 16 * time.Minute, RunAtStart: true,
+			Ready: func() <-chan struct{} {
+				if calls.Load() != 0 {
+					return release
+				}
+				return nil
+			},
+			Run: func(context.Context) error {
+				if calls.Add(1) == 1 {
+					return errors.New("offline")
+				}
+				return nil
+			},
+		})
+		synctest.Wait()
+		failed := s.Status()[0]
+		require.Equal(t, "offline", failed.LastError)
+		time.Sleep(time.Hour)
+		synctest.Wait()
+		assert.Equal(t, int32(1), calls.Load())
+		assert.Equal(t, failed, s.Status()[0], "a deferred poll is not an attempt")
+
+		close(release)
+		synctest.Wait()
+		got := s.Status()[0]
+		assert.Equal(t, int32(2), calls.Load())
+		assert.Equal(t, time.Now(), got.LastAttempt)
+		assert.Equal(t, got.LastAttempt, got.LastSuccess)
+		assert.Equal(t, got.LastAttempt.Add(16*time.Minute), got.NextRun)
+		assert.Empty(t, got.LastError)
+	})
+}
+
+func TestCancellationReleasesDeferredPoll(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var ran atomic.Bool
+		ctx, cancel := context.WithCancel(t.Context())
+		s := Start(ctx, Job{
+			Name: "paused", Interval: time.Minute, RunAtStart: true,
+			Ready: func() <-chan struct{} { return make(chan struct{}) },
+			Run:   func(context.Context) error { ran.Store(true); return nil },
+		})
+		synctest.Wait()
+		cancel()
+		s.Wait()
+		assert.False(t, ran.Load())
+		assert.Zero(t, s.Status()[0].LastAttempt)
+	})
+}

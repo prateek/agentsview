@@ -94,7 +94,6 @@ func TestPrepareWritesClaude(t *testing.T) {
 	require.NotNil(t, w.Session.FilePath)
 	assert.Equal(t, path, *w.Session.FilePath)
 	assert.Equal(t, db.CurrentDataVersion(), w.DataVersion)
-	assert.True(t, w.ReplaceMessages)
 	assert.True(t, w.ReplaceSessionTotal)
 	assert.False(t, w.RejectMessageCountDecrease)
 	assert.Equal(t, 1, w.Signals.SecretLeakCount)

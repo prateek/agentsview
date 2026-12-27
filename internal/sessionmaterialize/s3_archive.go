@@ -49,10 +49,10 @@ func installS3Revision(ctx context.Context, cfg config.Config, session *db.Sessi
 		return Result{}, err
 	}
 	home := filepath.Join(dataDir, "s3-materialized", machine, rev.ManifestID)
-	if err := s3reader.CheckIsolation(cfg, home); err != nil {
+	if err := s3reader.CheckIsolation(ctx, cfg, home); err != nil {
 		return Result{}, err
 	}
-	if err := checkArchiveDir(home); err != nil {
+	if err := checkArchiveDir(ctx, home); err != nil {
 		return Result{}, err
 	}
 	source := *session.FilePath
@@ -86,7 +86,10 @@ func installS3Revision(ctx context.Context, cfg config.Config, session *db.Sessi
 	}
 }
 
-func checkArchiveDir(dir string) error {
+func checkArchiveDir(ctx context.Context, dir string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	resolved, err := pathutil.ResolveAbsolute(dir)
 	if err != nil {
 		return err
@@ -139,7 +142,7 @@ func installS3Codex(ctx context.Context, manifest rawsync.Manifest, tree *rawder
 		return Result{}, err
 	}
 	for _, subdir := range []string{"sessions", "archived_sessions"} {
-		if err := checkArchiveDir(filepath.Join(home, subdir)); err != nil {
+		if err := checkArchiveDir(ctx, filepath.Join(home, subdir)); err != nil {
 			return Result{}, err
 		}
 	}

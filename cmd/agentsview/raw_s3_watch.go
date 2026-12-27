@@ -8,21 +8,49 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
-	"os/signal"
 	"slices"
-	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
 	"go.kenn.io/agentsview/internal/config"
+	"go.kenn.io/agentsview/internal/parser"
 	"go.kenn.io/agentsview/internal/rawcheckpoint"
 	"go.kenn.io/agentsview/internal/raws3"
+	"go.kenn.io/agentsview/internal/rawselection"
+	"go.kenn.io/agentsview/internal/rawsync"
 )
 
 type rawS3Archive struct {
-	store     *raws3.Store
-	providers []string
+	*raws3.Store
+	modeVerified     bool
+	allowFullContent bool
+	providers        []string
+}
+
+// A bound watcher may capture offline. The serialized worker checks the
+// remote mode on its first upload before disclosing any object names.
+func (a *rawS3Archive) verifyMode(ctx context.Context) error {
+	if !a.modeVerified {
+		if err := a.CheckMode(ctx); err != nil {
+			return err
+		}
+		a.modeVerified = true
+	}
+	return nil
+}
+
+func (a *rawS3Archive) CopyObject(ctx context.Context, tenant string, ref rawsync.ObjectRef, dst io.Writer) (rawsync.ObjectInfo, error) {
+	if err := a.verifyMode(ctx); err != nil {
+		return rawsync.ObjectInfo{}, err
+	}
+	return a.Store.CopyObject(ctx, tenant, ref, dst)
+}
+
+func (a *rawS3Archive) MissingObjects(ctx context.Context, provider parser.AgentType, refs []rawsync.ObjectRef) ([]rawsync.ObjectRef, error) {
+	if err := a.verifyMode(ctx); err != nil {
+		return nil, err
+	}
+	return a.Store.MissingObjects(ctx, provider, refs)
 }
 
 func newRawS3PushCommand(snapshot bool) *cobra.Command {
@@ -33,6 +61,7 @@ func newRawS3PushCommand(snapshot bool) *cobra.Command {
 		Args: cobra.NoArgs, SilenceUsage: true,
 	}
 	flags := cmd.Flags()
+	flags.BoolVar(&cfg.AllowFullContent, "allow-full-content", false, rawS3ContentHelp)
 	flags.StringVar(&cfg.S3Bucket, "s3-bucket", "", "Dedicated single-writer archive bucket")
 	flags.StringArrayVar(&cfg.Providers, "provider", nil, "Local raw capture provider (repeatable)")
 	flags.BoolVar(&cfg.AllowInsecureHTTP, "allow-insecure-http", false, "Allow HTTP on loopback for tests")
@@ -55,13 +84,16 @@ func newRawS3PushCommand(snapshot bool) *cobra.Command {
 		if !snapshot && (watch.Interval <= 0 || watch.Debounce <= 0 || watch.AuditLimit < 1 || watch.AuditLimit > 512) {
 			return errors.New("debounce and interval must be positive and audit-limit must be between 1 and 512")
 		}
-		ctx, cancel := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+		ctx, cancel := rawS3Context(cmd.Context())
 		defer cancel()
 		appCfg, err := config.LoadReadOnlyFor(config.ScopeLocal)
 		if err != nil {
 			return err
 		}
-		selected, err := selectRawSyncBackfillProviders(appCfg, cfg.Providers)
+		if err := checkS3Consent(appCfg, cfg.AllowFullContent); err != nil {
+			return err
+		}
+		selected, err := rawselection.Backfill(ctx, appCfg, cfg.Providers)
 		if err != nil {
 			return err
 		}
@@ -69,27 +101,33 @@ func newRawS3PushCommand(snapshot bool) *cobra.Command {
 		for _, item := range selected {
 			cfg.Providers = append(cfg.Providers, string(item.Provider.Definition().Type))
 		}
-		remote, dest, err := openRawS3(ctx, cfg.S3Bucket, cfg.AllowInsecureHTTP)
+		open := raws3.PrepareWatcher
+		if snapshot {
+			open = raws3.OpenWithKey
+		}
+		remote, dest, err := openRawS3Using(ctx, cfg.S3Bucket, cfg.AllowInsecureHTTP, open)
 		if err != nil {
 			return err
 		}
 		if remote.ReadOnly() {
 			return errors.New("S3 capture requires the writer key")
 		}
+		remote.UseCatalogCache(appCfg.DataDir)
 		cfg.Server, cfg.DeviceID, cfg.s3Transport = dest, remote.Identity().DeviceID, remote
 		if snapshot {
+			cfg.s3Policy = &rawS3Policy{dataDir: appCfg.DataDir, allowFullContent: cfg.AllowFullContent, remote: remote}
 			return publishRawS3Snapshot(ctx, cmd.OutOrStdout(), appCfg, cfg, selected, remote, strict)
 		}
 		conn := rawSyncConnection{
 			Server: dest, DeviceID: cfg.DeviceID,
-			archive: &rawS3Archive{store: remote, providers: cfg.Providers},
+			archive: &rawS3Archive{Store: remote, providers: cfg.Providers, allowFullContent: cfg.AllowFullContent},
 		}
 		return runRawSyncWatchWithConnection(ctx, appCfg, conn, watch)
 	}
 	return cmd
 }
 
-func publishRawS3Snapshot(ctx context.Context, out io.Writer, appCfg config.Config, cfg rawSyncBackfillConfig, selected []rawSyncBackfillProvider, remote *raws3.Store, strict bool) error {
+func publishRawS3Snapshot(ctx context.Context, out io.Writer, appCfg config.Config, cfg rawSyncBackfillConfig, selected []rawselection.BackfillProvider, remote *raws3.Store, strict bool) error {
 	// A fresh scan never resumes a different point-in-time view. The outbox
 	// still retries any pending generations and reuses unchanged receipts.
 	var nonce [16]byte

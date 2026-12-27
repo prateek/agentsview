@@ -2199,6 +2199,11 @@ Grant only list and read access, including access to the bucket mode marker.
 
 For [encrypted history](/docs/commands/#encrypt-a-new-s3-archive), use a
 reader key. A recovery key also works. AgentsView refuses a writer key.
+Use a regular file owned by the process user with mode `0600`. In a container,
+copy a projected secret to a private directory owned by the runtime user
+before starting AgentsView. A symlink or a `0400` file will fail the check.
+Keep the directory outside watched roots. Restart after rotating credentials.
+
 A trusted checkpoint from the writer helps detect missing history on
 first use. Without one, a new reader can accept a complete older catalog.
 After observing a revision, the reader rejects catalogs that omit it or
@@ -2207,19 +2212,33 @@ with `allow_plaintext = true` and omit `checkpoint`. Plaintext mode relies
 on trusted storage and writers.
 
 Choose a permanent name with lowercase letters, digits and internal hyphens.
-Keep it distinct from local and remote sources. SQLite binds the name to
-the endpoint, bucket and archive mode, including the encryption identities.
+Keep it distinct from local and remote sources. On the first nonempty
+verified catalog, SQLite binds the name to the endpoint, bucket and
+archive mode, including the encryption identities. An empty bucket cannot
+erase an existing binding.
 Removing an entry stops future refreshes after restart. It leaves local
 history and its binding intact. Use a different data directory for a fresh
 start. A profile with configured readers or saved reader bindings cannot
 push its archive to PostgreSQL or ClickHouse. Use a separate profile for
 replication. Protect other exports and backups as you would local sessions.
 
+Before upgrading, stop the daemon and back up the profile. This version
+advances writable archives to data version 278, even without a subscription.
+Older binaries refuse that version to prevent loss of reader ownership
+records. For rollback, use the earlier binary with its matching pre-upgrade
+backup. Keep the newer profile, keys, checkpoint and queued work intact.
+
 Restart the daemon to apply subscription changes. With ingestion enabled,
 the reader checks at startup and about every five minutes while active.
-The scheduler adds jitter and backs off on failure. Each reader gets up to
-ten minutes per pass. Each pass checks the full commit catalog, so request
-count grows with history. The [archive limits](/docs/commands/#push-raw-history-to-s3)
+Each reader backs off independently. If a check falls due during idle,
+the daemon catches up on wake. A pass has up to ten minutes. It lists
+the complete commit history and reuses verified records whose object
+versions still match. A private local cache lets the next pass reuse
+completed manifest downloads after a timeout. A failed listing or a hard
+shutdown can lose that progress. Servers without stable object validators
+require fresh downloads. Listing and local verification still scale with
+history. Missing history still fails verification.
+The [archive limits](/docs/commands/#push-raw-history-to-s3)
 apply. The reader follows individual sources independently. Use snapshot
 restore when you need one specific inventory. `--no-sync` disables automatic
 refreshes.

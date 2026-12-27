@@ -11,6 +11,7 @@ import (
 	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/db"
 	"go.kenn.io/agentsview/internal/parser"
+	"go.kenn.io/agentsview/internal/rawselection"
 )
 
 const hostedLocalHistoryWarning = "warning: hosted local history is read-only and may be out of date. Use your configured server for current results, such as session commands with --server URL"
@@ -37,7 +38,7 @@ func rawSyncProviderHasGap(cfg config.Config, factory parser.ProviderFactory) bo
 		if root == "" {
 			continue
 		}
-		if rawSyncS3Root(root) || (!supported && (explicit || rawSyncRootExists(root))) {
+		if rawselection.IsS3(root) || (!supported && (explicit || rawSyncRootExists(root))) {
 			return true
 		}
 	}

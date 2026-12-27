@@ -90,8 +90,8 @@ fork pull requests, scheduled checks, and desktop builds. Select labels from
 [GitHub's supported runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners).
 Keep the explicit architecture labels for Linux ARM64 and macOS desktop builds.
 
-Only workflows running in `kenn-io/agentsview` can use its Namespace runners.
-A PR to that repository follows its runner policy even if the head is a fork.
+Only workflows running in `kenn-io/agentsview` can use its Namespace runners. A
+PR to that repository follows its runner policy even if the head is a fork.
 Workflows running in a fork use `ubuntu-latest` for all the Namespace jobs
 below, including the jobs that choose and enforce the required checks.
 

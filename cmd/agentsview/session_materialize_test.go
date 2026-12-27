@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"go.kenn.io/agentsview/internal/db"
+	"go.kenn.io/agentsview/internal/service"
 )
 
 func TestLoadMaterializeSessionMissing(t *testing.T) {
@@ -58,12 +59,25 @@ func TestSessionMaterializeExpectedManifest(t *testing.T) {
 	t.Cleanup(func() { assert.NoError(t, database.Close()) })
 	const id = "laptop~11111111-1111-4111-8111-111111111111"
 	source, displayed, current := strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("c", 64)
-	reference := "s3-archive://laptop/" + source + "/" + current
-	require.NoError(t, database.UpsertSession(t.Context(), db.Session{
-		ID: id, Agent: "claude", Machine: "laptop", Project: "fixture", FilePath: &reference,
-	}))
+	session := db.Session{
+		ID: id, Agent: "claude", Machine: "laptop", Project: "fixture", MessageCount: 2, UserMessageCount: 2,
+		FilePath: new(db.S3SessionPath("laptop", source, displayed)),
+	}
+	require.NoError(t, database.UpsertSession(t.Context(), session))
+	registerSQLiteDaemonRuntime(t, dataDir)
+	seedSearchMessage(t, dataDir, id, "needle")
+	output, err := executeCommand(newRootCommand(), "session", "search", "needle", "--json")
+	require.NoError(t, err)
+	page := decodeCLIJSON[service.ContentSearchResult](t, output)
+	require.Len(t, page.Matches, 1)
+	hit := page.Matches[0]
+	require.Equal(t, id, hit.SessionID)
+	require.Equal(t, displayed, hit.S3ManifestID)
+
+	session.FilePath = new(db.S3SessionPath("laptop", source, current))
+	require.NoError(t, database.UpsertSession(t.Context(), session))
 	for _, tc := range []struct{ expected, want string }{
-		{displayed, "indexed S3 revision changed"},
+		{hit.S3ManifestID, "indexed S3 revision changed"},
 		{source, "indexed S3 revision changed"},
 		// An exact match still needs the configured reader. A missing reader
 		// must never fall back to another source with the same native ID.

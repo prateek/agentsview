@@ -47,7 +47,8 @@ func (s *Store) writeSnapshotRecord(ctx context.Context, key string, value []byt
 		}
 		return nil
 	}
-	return s.writeMetadata(ctx, key, value, &rows.size)
+	_, err = s.writeMetadata(ctx, key, value, &rows.size)
+	return err
 }
 
 func (s *Store) readSnapshotRecord(ctx context.Context, key string) ([]byte, error) {

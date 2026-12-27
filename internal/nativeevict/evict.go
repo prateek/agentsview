@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -15,10 +16,19 @@ import (
 	"go.kenn.io/agentsview/internal/raws3"
 )
 
+// Each apply attempt can require a fresh discovery of every provider root.
+// Count failed attempts too, so a busy or unavailable archive cannot defeat
+// the bound. A preview performs one discovery regardless of its size.
+const maxApplyAttempts = 32
+
+type currentReader interface {
+	RestoreCurrent(context.Context, string, raws3.Revision) (raws3.Report, error)
+}
+
 // Run independently restores each eligible source. Apply requires exclusive
 // access to the writer checkpoint and an initialized journal.
-func Run(ctx context.Context, store *raws3.Store, journal Journal,
-	policy raws3.Retention, manifest string, candidates []Candidate, scan func() ([]Candidate, error),
+func Run(ctx context.Context, store currentReader, journal Journal,
+	policy raws3.Retention, manifest string, candidates []Candidate, scan func(context.Context, string) ([]Candidate, error),
 ) ([]raws3.CacheResult, error) {
 	requested := slices.Clone(policy.Keep)
 	if manifest != "" {
@@ -31,7 +41,8 @@ func Run(ctx context.Context, store *raws3.Store, journal Journal,
 	}
 	before := time.Now().Add(-policy.OlderThan)
 	results := []raws3.CacheResult{}
-	var incomplete error
+	var incomplete, limited error
+	attempts := 0
 	for _, c := range candidates {
 		if err := ctx.Err(); err != nil {
 			return results, err
@@ -57,6 +68,17 @@ func Run(ctx context.Context, store *raws3.Store, journal Journal,
 			results = append(results, row)
 			continue
 		}
+		if policy.Apply {
+			if attempts == maxApplyAttempts {
+				row.Reason = "batch limit reached"
+				results = append(results, row)
+				if limited == nil {
+					limited = fmt.Errorf("native apply limited to %d recovery attempts, repeat the command or use --manifest to select a deferred revision", maxApplyAttempts)
+				}
+				continue
+			}
+			attempts++
+		}
 		digest, err := nativeRecoveryDigest(ctx, store, c.Revision)
 		if err != nil {
 			row.Reason = "independent recovery failed"
@@ -74,7 +96,7 @@ func Run(ctx context.Context, store *raws3.Store, journal Journal,
 		}
 		// A new conversation can introduce a dependency while a recovery
 		// is in progress. Re-evaluate before each move.
-		current, err := scan()
+		current, err := scan(ctx, c.Path)
 		if err != nil {
 			return results, err
 		}
@@ -87,12 +109,12 @@ func Run(ctx context.Context, store *raws3.Store, journal Journal,
 		}
 		results = append(results, row)
 	}
-	return results, errors.Join(ctx.Err(), incomplete)
+	return results, errors.Join(ctx.Err(), incomplete, limited)
 }
 
 // Recover from the reader's catalog into fresh private storage. The digest
 // covers the reconstructed file, which can span many archive objects.
-func nativeRecoveryDigest(ctx context.Context, store *raws3.Store, rev raws3.Revision) (digest [32]byte, resultErr error) {
+func nativeRecoveryDigest(ctx context.Context, store currentReader, rev raws3.Revision) (digest [32]byte, resultErr error) {
 	base, err := os.MkdirTemp("", "agentsview-recovery-*")
 	if err != nil {
 		return digest, err

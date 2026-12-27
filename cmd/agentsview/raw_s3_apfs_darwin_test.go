@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/agentsview/internal/parser"
+	"go.kenn.io/agentsview/internal/rawselection"
 	"go.kenn.io/agentsview/internal/rawtest"
 	"golang.org/x/sys/unix"
 )
@@ -21,11 +22,11 @@ func TestRawS3APFS(t *testing.T) {
 	rawtest.CodexTools(t, rollouts)
 	index := filepath.Join(filepath.Dir(rollouts), "session_index.jsonl")
 	require.NoError(t, os.WriteFile(index, []byte("{}\n"), 0o600))
-	var selected []rawSyncBackfillProvider
+	var selected []rawselection.BackfillProvider
 	for typ, root := range map[parser.AgentType]string{parser.AgentClaude: claude, parser.AgentCodex: rollouts} {
 		provider, ok := parser.NewProvider(typ, parser.ProviderConfig{Roots: []string{root}})
 		require.True(t, ok)
-		selected = append(selected, rawSyncBackfillProvider{Provider: provider, ConfigEntries: []string{root}, ConfiguredRoots: []string{root}})
+		selected = append(selected, rawselection.BackfillProvider{Provider: provider, ConfigEntries: []string{root}, ConfiguredRoots: []string{root}})
 	}
 	_, err = validateAPFSSnapshot(t.Context(), selected)
 	require.ErrorIs(t, err, errAPFSSnapshot, "the writable fixture must fail the real kernel check")

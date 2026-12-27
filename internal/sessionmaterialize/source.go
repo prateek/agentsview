@@ -203,7 +203,7 @@ func installClaude(ctx context.Context, session *db.Session, cwd, source, id str
 	paths := make([]string, len(installed))
 	for i, f := range installed {
 		if isolatedHome != "" {
-			if err := checkArchiveDir(filepath.Dir(f.path)); err != nil {
+			if err := checkArchiveDir(ctx, filepath.Dir(f.path)); err != nil {
 				return Result{}, err
 			}
 		}

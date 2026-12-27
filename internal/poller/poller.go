@@ -18,6 +18,10 @@ type Job struct {
 	Jitter     time.Duration
 	Cooldown   time.Duration
 	RunAtStart bool
+	// Ready optionally defers a due attempt until the returned channel
+	// closes. A nil channel admits immediately. While waiting, the last
+	// outcome and cooldown still describe the previous real attempt.
+	Ready func() <-chan struct{}
 	// Run must return promptly when its context is canceled.
 	Run func(context.Context) error
 }
@@ -147,6 +151,19 @@ func (s *Scheduler) run(j *job) {
 		if reply == nil && now.Before(cooldown) {
 			status.NextRun = cooldown.Add(jitter(j.Jitter))
 		} else {
+			if j.Ready != nil {
+				if ready := j.Ready(); ready != nil {
+					select {
+					case <-s.ctx.Done():
+						return
+					case <-ready:
+					}
+					if s.ctx.Err() != nil {
+						return
+					}
+					now = time.Now()
+				}
+			}
 			status.LastAttempt = now
 			j.publish(status)
 			err = j.Run(s.ctx)

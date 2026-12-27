@@ -3,12 +3,11 @@ package config
 import (
 	"errors"
 	"fmt"
-	"net/url"
 	"regexp"
-	"strconv"
 	"strings"
 
 	"go.kenn.io/agentsview/internal/environ"
+	"go.kenn.io/agentsview/internal/httputil"
 	"go.kenn.io/agentsview/internal/parser"
 	"go.kenn.io/agentsview/internal/pathutil"
 )
@@ -50,26 +49,13 @@ func (r S3Reader) Normalize() (S3Reader, error) {
 	if len(r.Bucket) < 3 || !readerLabel.MatchString(r.Bucket) {
 		return r, errors.New("invalid S3 reader bucket")
 	}
-	u, err := url.Parse(r.Endpoint)
-	if err != nil || u.Hostname() == "" || u.User != nil || u.RawPath != "" || strings.HasSuffix(u.Host, ":") ||
-		(u.Path != "" && u.Path != "/") || u.ForceQuery || u.RawQuery != "" || strings.Contains(r.Endpoint, "#") {
+	u, err := httputil.ParseDestination(r.Endpoint)
+	if err != nil || u.RawPath != "" || (u.Path != "" && u.Path != "/") {
 		return r, errors.New("S3 reader endpoint must be a bare URL")
 	}
 	loopback := u.Hostname() == "127.0.0.1" || u.Hostname() == "::1"
 	if (r.AllowInsecureHTTP && (!loopback || u.Scheme != "http")) || (!r.AllowInsecureHTTP && u.Scheme != "https") {
 		return r, errors.New("S3 reader endpoint requires HTTPS except for explicit loopback HTTP tests")
-	}
-	u.Host = strings.ToLower(u.Host)
-	if port := u.Port(); port != "" {
-		n, err := strconv.ParseUint(port, 10, 16)
-		if err != nil || n == 0 {
-			return r, errors.New("invalid S3 reader endpoint port")
-		}
-		u.Host = strings.TrimSuffix(u.Host, ":"+port)
-		defaultPort := u.Scheme == "https" && n == 443 || u.Scheme == "http" && n == 80
-		if !defaultPort {
-			u.Host += ":" + strconv.FormatUint(n, 10)
-		}
 	}
 	u.Path = ""
 	r.Endpoint = u.String()

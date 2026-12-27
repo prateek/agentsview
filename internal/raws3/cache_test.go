@@ -3,8 +3,10 @@
 package raws3
 
 import (
+	"encoding/json/v2"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -244,4 +246,151 @@ func TestCacheEvictEncryptedWithRecoveryKey(t *testing.T) {
 	require.NoError(t, err)
 	assert.FileExists(t, cacheFile(data, "one.jsonl"))
 	assert.FileExists(t, cacheFile(data, "side.txt"))
+}
+
+func TestCachePopulateValidatesExistingMembers(t *testing.T) {
+	t.Parallel()
+	for _, change := range []string{"missing file", "missing companion", "edited companion", "extra directory", "missing receipt", "wrong receipt"} {
+		t.Run(change, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			f := newCacheFixture(t)
+			good, _, _ := f.install(t, "other")
+			bad, data, _ := f.install(t, "one")
+			goodReceipt := filepath.Join(f.Directory, good, "receipt.json")
+			before, err := os.ReadFile(goodReceipt)
+			require.NoError(t, err)
+			reason := "local_changed"
+			side := cacheFile(data, "side.txt")
+			receipt := filepath.Join(f.Directory, bad, "receipt.json")
+			switch change {
+			case "missing file":
+				require.NoError(t, os.Remove(cacheFile(data, "one.jsonl")))
+			case "missing companion":
+				require.NoError(t, os.Remove(side))
+			case "edited companion":
+				require.NoError(t, os.Chmod(side, 0o600))
+				require.NoError(t, os.WriteFile(side, []byte("sidecar-new"), 0o600))
+				require.NoError(t, os.Chmod(side, 0o400))
+			case "extra directory":
+				require.NoError(t, os.Mkdir(filepath.Join(data, "extra"), 0o700))
+			case "missing receipt":
+				require.NoError(t, os.Remove(receipt))
+				reason = "invalid_local_state"
+			case "wrong receipt":
+				require.NoError(t, os.WriteFile(receipt, before, 0o600))
+				reason = "invalid_local_state"
+			}
+			report, err := f.Populate(ctx, "")
+			require.Error(t, err)
+			require.Len(t, report, 2)
+			for _, row := range report {
+				if row.ManifestID == good {
+					assert.Equal(t, "keep", row.Action)
+					assert.Equal(t, "already_installed", row.Reason)
+				} else {
+					assert.Equal(t, bad, row.ManifestID)
+					assert.Equal(t, "defer", row.Action)
+					assert.Equal(t, reason, row.Reason)
+				}
+			}
+			after, err := os.ReadFile(goodReceipt)
+			require.NoError(t, err)
+			assert.Equal(t, before, after)
+			if change == "edited companion" {
+				got, err := os.ReadFile(side)
+				require.NoError(t, err)
+				assert.Equal(t, "sidecar-new", string(got))
+			}
+		})
+	}
+}
+
+func TestCachePopulateVerifiesChunkedFiles(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newCacheFixture(t)
+	rev, _ := commitSharedCompanion(t, f.store)
+	_, err := f.Populate(ctx, rev.ManifestID)
+	require.NoError(t, err)
+	data := filepath.Join(f.Directory, rev.ManifestID, "data")
+	main := cacheFile(data, "one.jsonl")
+	// The existing copy is sufficient. Do not download the body again.
+	require.NoError(t, os.RemoveAll(filepath.Join(f.bucket, "objects")))
+	report, err := f.Populate(ctx, rev.ManifestID)
+	require.NoError(t, err)
+	require.Len(t, report, 1)
+	assert.Equal(t, "already_installed", report[0].Reason)
+
+	// Neither a local receipt nor a matching length vouches for the second chunk.
+	require.NoError(t, os.Chmod(main, 0o600))
+	require.NoError(t, os.WriteFile(main, []byte("prefixsuffiX"), 0o600))
+	require.NoError(t, os.Chmod(main, 0o400))
+	receipt := filepath.Join(f.Directory, rev.ManifestID, "receipt.json")
+	var record cacheReceipt
+	body, err := os.ReadFile(receipt)
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(body, &record))
+	file, err := os.Open(main)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = file.Close() })
+	identity, err := cacheFileID(file)
+	require.NoError(t, err)
+	record.Files["claude/root-a/demo/one.jsonl"] = identity
+	body, err = json.Marshal(record)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(receipt, body, 0o600))
+	report, err = f.Populate(ctx, rev.ManifestID)
+	require.Error(t, err)
+	require.Len(t, report, 1)
+	assert.Equal(t, "local_changed", report[0].Reason)
+}
+
+func TestCacheFailedPopulationDoesNotBlockEviction(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newCacheFixture(t)
+	f.install(t, "good")
+	m := putHistoryFile(t, f.store, "new", "", "test")
+	commit, err := f.store.CommitManifest(ctx, m)
+	require.NoError(t, err)
+	object := filepath.Join(f.bucket, "objects", m.Entries[0].Objects[0].SHA256)
+	require.NoError(t, os.Rename(object, object+".offline"))
+	_, err = f.Populate(ctx, commit.ManifestID)
+	require.Error(t, err)
+	unit := filepath.Join(f.Directory, commit.ManifestID)
+	require.NoDirExists(t, unit)
+	require.NoError(t, os.Rename(object+".offline", object))
+	policy := Retention{OlderThan: time.Nanosecond}
+	rows, err := f.Evict(ctx, "", policy)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "eligible", rows[0].Action)
+
+	// A legacy failed download left just the empty directory. This remains
+	// harmless even if the old manifest no longer appears in the catalog.
+	unknown := strings.Repeat("f", 64)
+	require.NoError(t, os.Mkdir(filepath.Join(f.Directory, unknown), 0o700))
+	rows, err = f.Evict(ctx, unknown, policy)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "absent", rows[0].Action)
+
+	require.NoError(t, os.Mkdir(unit, 0o700))
+	rows, err = f.Evict(ctx, commit.ManifestID, policy)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "absent", rows[0].Action)
+	foreign := filepath.Join(unit, "unknown")
+	require.NoError(t, os.WriteFile(foreign, nil, 0o600))
+	_, err = f.Evict(ctx, commit.ManifestID, policy)
+	require.Error(t, err)
+	_, err = f.Populate(ctx, commit.ManifestID)
+	require.Error(t, err)
+	require.FileExists(t, foreign)
+	require.NoError(t, os.Remove(foreign))
+	rows, err = f.Populate(ctx, commit.ManifestID)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "cached", rows[0].Action)
 }

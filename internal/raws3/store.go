@@ -10,12 +10,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"regexp"
 	"sort"
-	"strings"
 	"sync"
 
+	"go.kenn.io/agentsview/internal/httputil"
 	"go.kenn.io/agentsview/internal/parser"
 	"go.kenn.io/agentsview/internal/rawsync"
 	"go.kenn.io/kit/objectstore"
@@ -39,14 +38,17 @@ type objectBackend interface {
 }
 
 type Store struct {
-	objects    objectBackend
-	mode       objectBackend
-	keys       *archiveKeys
-	checkpoint string
-	readOnly   bool
-	commitMu   sync.Mutex
-	commits    *catalogSize // protected by commitMu, invalidated on uncertain writes
-	id         rawsync.AuthIdentity
+	endpoint    string
+	catalogFile string
+	objects     objectBackend
+	mode        objectBackend
+	keys        *archiveKeys
+	checkpoint  string
+	readOnly    bool
+	commitMu    sync.Mutex
+	verified    commitMemo
+	commits     *catalogSize // protected by commitMu, invalidated on uncertain writes
+	id          rawsync.AuthIdentity
 }
 
 var bucketRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$`)
@@ -71,18 +73,40 @@ func OpenReader(ctx context.Context, cfg s3.Config, keyPath, checkpointPath stri
 	if err != nil {
 		return nil, "", err
 	}
-	binding := sha256.Sum256(fmt.Appendf(nil, "%s\x00%s\x00%s", cfg.Endpoint, cfg.Bucket, store.modeValue()))
-	return store, hex.EncodeToString(binding[:]), nil
+	return store, store.binding(), nil
 }
 
 func openStore(ctx context.Context, cfg s3.Config, keyPath, checkpointPath string, readOnly bool) (*Store, error) {
+	store, err := prepareStore(ctx, cfg, keyPath, checkpointPath, readOnly)
+	if err != nil {
+		return nil, err
+	}
+	if err := store.CheckMode(ctx); err != nil {
+		return nil, err
+	}
+	return store, nil
+}
+
+// PrepareWatcher validates local settings without contacting the bucket.
+// The watcher must call CheckMode before enrolling a destination or
+// negotiating object references. Each publication checks the mode again.
+func PrepareWatcher(ctx context.Context, cfg s3.Config, keyPath, checkpointPath string) (*Store, error) {
+	return prepareStore(ctx, cfg, keyPath, checkpointPath, false)
+}
+
+func (s *Store) CheckMode(ctx context.Context) error {
+	return s.checkMode(ctx, false)
+}
+
+func prepareStore(ctx context.Context, cfg s3.Config, keyPath, checkpointPath string, readOnly bool) (*Store, error) {
 	if !bucketRE.MatchString(cfg.Bucket) {
 		return nil, errors.New("invalid S3 bucket name (use lowercase letters, digits and hyphens)")
 	}
-	u, err := url.Parse(cfg.Endpoint)
-	if err != nil || u == nil || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.ForceQuery {
+	u, err := httputil.ParseDestination(cfg.Endpoint)
+	if err != nil || u.Path != "" {
 		return nil, errors.New("AWS_S3_ENDPOINT must be a bare endpoint URL")
 	}
+	cfg.Endpoint = u.String()
 	loopback := u.Hostname() == "127.0.0.1" || u.Hostname() == "::1"
 	allowHTTP := cfg.AllowInsecureTransport && u.Scheme == "http" && loopback
 	if u.Scheme != "https" && !allowHTTP {
@@ -118,15 +142,11 @@ func openStore(ctx context.Context, cfg s3.Config, keyPath, checkpointPath strin
 	if err != nil {
 		return nil, err
 	}
-	store := &Store{objects: client, mode: mode, id: id, keys: keys, checkpoint: checkpointPath, readOnly: readOnly}
-	if err := store.checkMode(ctx, false); err != nil {
-		return nil, err
-	}
-	return store, nil
+	return &Store{endpoint: cfg.Endpoint, objects: client, mode: mode, id: id, keys: keys, checkpoint: checkpointPath, readOnly: readOnly}, nil
 }
 
-func (s *Store) CopyObject(ctx context.Context, tenant string, r rawsync.ObjectRef, dst io.Writer) (rawsync.ObjectInfo, error) {
-	var zero rawsync.ObjectInfo
+func (s *Store) inspectObject(ctx context.Context, tenant string, r rawsync.ObjectRef) (objectstore.Metadata, error) {
+	var zero objectstore.Metadata
 	if _, err := rawsync.NewObjectRef(r.SHA256, r.Length); err != nil {
 		return zero, err
 	}
@@ -141,9 +161,18 @@ func (s *Store) CopyObject(ctx context.Context, tenant string, r rawsync.ObjectR
 	if (s.keys == nil && m.Size != r.Length) || (s.keys != nil && (m.Size <= r.Length || m.Size > r.Length+envelopeOverhead)) {
 		return zero, objectstore.ErrChecksumMismatch
 	}
+	return m, nil
+}
+
+func (s *Store) CopyObject(ctx context.Context, tenant string, r rawsync.ObjectRef, dst io.Writer) (rawsync.ObjectInfo, error) {
+	var zero rawsync.ObjectInfo
+	m, err := s.inspectObject(ctx, tenant, r)
+	if err != nil {
+		return zero, err
+	}
 	digest := sha256.New()
 	if m.Size != 0 {
-		body, err := s.objects.OpenRange(ctx, key, m.Revision, 0, m.Size)
+		body, err := s.objects.OpenRange(ctx, m.Key, m.Revision, 0, m.Size)
 		if err != nil {
 			return zero, err
 		}
@@ -169,7 +198,8 @@ func (s *Store) CopyObject(ctx context.Context, tenant string, r rawsync.ObjectR
 func (s *Store) MissingObjects(ctx context.Context, _ parser.AgentType, refs []rawsync.ObjectRef) ([]rawsync.ObjectRef, error) {
 	var missing []rawsync.ObjectRef
 	for _, r := range refs {
-		_, err := s.CopyObject(ctx, s.id.TenantID, r, io.Discard)
+		// CommitManifest still authenticates every body immediately before publication.
+		_, err := s.inspectObject(ctx, s.id.TenantID, r)
 		if errors.Is(err, objectstore.ErrNotFound) {
 			missing = append(missing, r)
 		} else if err != nil {
@@ -218,26 +248,11 @@ func sourcePrefix(m rawsync.Manifest) string { return "commits/" + SourceID(m) +
 
 func slot(m rawsync.Manifest, n int64) string { return fmt.Sprintf("%s%020d", sourcePrefix(m), n) }
 
-func (s *Store) readManifest(ctx context.Context, m objectstore.Metadata) (rawsync.CanonicalManifest, error) {
-	var zero rawsync.CanonicalManifest
-	limits := rawsync.DefaultManifestLimits()
-	b, err := s.readMetadata(ctx, m, int64(limits.MaxCanonicalBytes)+65)
-	if err != nil {
-		return zero, err
-	}
-	if len(b) <= 65 || b[64] != '\n' {
-		return zero, errors.New("invalid S3 commit")
-	}
-	c, err := rawsync.ParseCanonicalManifest(s.id, string(b[:64]), b[65:], limits)
-	if err != nil {
-		return zero, err
-	}
-	return c, CheckSourceSize(c.Manifest.Entries)
-}
-
 // Catalog validates the complete per-source parent chains. Missing generations
 // and divergent histories are hard failures, never a silent best effort.
 func (s *Store) Catalog(ctx context.Context) ([]Revision, error) {
+	s.commitMu.Lock()
+	defer s.commitMu.Unlock()
 	return s.history(ctx, "")
 }
 
@@ -248,7 +263,7 @@ type catalogSize struct {
 
 func (size *catalogSize) add(n int64) error {
 	if size.count >= maxCatalogRows || n <= 0 || n > maxCatalogBytes-size.bytes {
-		return errors.New("S3 archive catalog exceeds limit")
+		return rawsync.ErrCatalogFull
 	}
 	size.count++
 	size.bytes += n
@@ -301,38 +316,15 @@ func (s *Store) history(ctx context.Context, source string) ([]Revision, error) 
 		size := rows.size
 		s.commits = &size
 	}
-	revs, err := s.decodeHistory(ctx, rows, source)
+	if !s.ReadOnly() && s.verified == nil {
+		s.verified = make(commitMemo)
+	}
+	revs, err := s.decodeHistory(ctx, rows, source, s.verified)
 	if err != nil {
 		return nil, err
 	}
 	if err := s.checkCheckpoint(ctx, revs); err != nil {
 		return nil, err
-	}
-	return revs, nil
-}
-
-func (s *Store) decodeHistory(ctx context.Context, rows catalogRows, source string) ([]Revision, error) {
-	revs := make([]Revision, 0)
-	for _, row := range rows.entries {
-		if s.checkpoint == "" && !strings.HasPrefix(row.Key, source) {
-			continue
-		}
-		c, err := s.readManifest(ctx, row)
-		if err != nil {
-			return nil, err
-		}
-		rev := Revision{ID: c.ManifestID, Manifest: c.Manifest, Generation: 1, Latest: true}
-		parent := ""
-		if n := len(revs); n > 0 && sourcePrefix(revs[n-1].Manifest) == sourcePrefix(c.Manifest) {
-			prev := &revs[n-1]
-			prev.Latest = false
-			parent = prev.ID
-			rev.Generation = prev.Generation + 1
-		}
-		if s.commitKey(c.Manifest, rev.Generation) != row.Key || c.Manifest.ExpectedParentReceipt != parent {
-			return nil, errors.New("S3 source sequence or parent mismatch")
-		}
-		revs = append(revs, rev)
 	}
 	return revs, nil
 }
@@ -400,14 +392,17 @@ func (s *Store) CommitManifest(ctx context.Context, m rawsync.Manifest) (rawsync
 		break
 	}
 	if m.ExpectedParentReceipt != parent {
-		return zero, rawsync.ErrConflict
+		return zero, rawsync.ErrParentConflict
 	}
 	data := append([]byte(c.ManifestID+"\n"), c.CanonicalJSON...)
-	if err := s.writeMetadata(ctx, s.commitKey(m, result.Generation), data, s.commits); err != nil {
+	published, err := s.writeMetadata(ctx, s.commitKey(m, result.Generation), data, s.commits)
+	if err != nil {
 		s.commits = nil
 		return zero, err
 	}
-	history = append(history, Revision{ID: c.ManifestID, Generation: result.Generation, Latest: true, Manifest: c.Manifest})
+	rev := Revision{ID: c.ManifestID, Generation: result.Generation, Latest: true, Manifest: c.Manifest}
+	s.verified.remember(cacheKey(s.binding(), published), rev)
+	history = append(history, rev)
 	if err := s.advanceCheckpoint(ctx, history); err != nil {
 		return zero, err
 	}

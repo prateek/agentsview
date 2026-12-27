@@ -863,9 +863,11 @@ CREATE INDEX IF NOT EXISTS idx_provider_freshness_updated_at
 // (275: distinguish Pi shell commands from their output.)
 // (276: retain Copilot terminal results and decode CLI workspace titles.)
 // (277: recover Claude fast billing from archived usage.)
+// (278: keep older binaries from discarding S3 ownership or replicating imports.)
 const (
 	codexUsageClassificationDataVersion = 204
-	dataVersion                         = 277
+	s3ReaderDataVersion                 = 278
+	dataVersion                         = s3ReaderDataVersion
 )
 
 const archiveOnlyVersionBase = 1 << 20

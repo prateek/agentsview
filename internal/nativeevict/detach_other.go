@@ -13,3 +13,7 @@ func detachNative(context.Context, string, string, [32]byte, time.Time, bool) (s
 }
 
 func redundantNativeProbe(string) bool { return false }
+
+type lineageStamp struct{}
+
+func stampLineage(context.Context, string, bool) (lineageStamp, bool) { return lineageStamp{}, false }

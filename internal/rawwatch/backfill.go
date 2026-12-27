@@ -9,6 +9,7 @@ import (
 	"go.kenn.io/agentsview/internal/parser"
 	"go.kenn.io/agentsview/internal/rawcapture"
 	"go.kenn.io/agentsview/internal/rawcheckpoint"
+	"go.kenn.io/agentsview/internal/rawsync"
 	"go.kenn.io/agentsview/internal/rawupload"
 )
 
@@ -70,7 +71,18 @@ func RunBackfill(ctx context.Context, store *rawcheckpoint.Store, capturer *rawc
 		for range options.BatchSize {
 			_, found, err := uploader.UploadNextForBackfill(ctx, runID)
 			if err != nil {
-				failure = "upload"
+				switch {
+				case errors.Is(err, rawsync.ErrParentConflict) && errors.Is(err, rawupload.ErrPermanentFailure):
+					// The conflicting chain is durably blocked. Other roots
+					// and sources can still make progress on this run.
+					continue
+				case errors.Is(err, rawsync.ErrCatalogFull):
+					failure = string(rawcheckpoint.GenerationFailureCatalogFull)
+				case errors.Is(err, rawupload.ErrAuthorization):
+					failure = string(rawcheckpoint.GenerationFailureAuthorization)
+				default:
+					failure = "upload"
+				}
 				return false, rawcheckpoint.ErrBackfillIncomplete
 			}
 			if !found {
@@ -125,8 +137,14 @@ func RunBackfill(ctx context.Context, store *rawcheckpoint.Store, capturer *rawc
 			// Pending includes invalidated bindings whose queue rows were
 			// removed. Neither missing nor deferred work permits a new scan.
 			if current.Pending > 0 {
-				failure = "deferred"
-				return current, rawcheckpoint.ErrBackfillIncomplete
+				blocks, err := store.BackfillBlocks(ctx, runID)
+				if err != nil || blocks.ParentConflicts != current.Pending {
+					failure = "deferred"
+					if blocks.Authorization > 0 {
+						failure = string(rawcheckpoint.GenerationFailureAuthorization)
+					}
+					return current, rawcheckpoint.ErrBackfillIncomplete
+				}
 			}
 			batch, err := auditor.AuditProvider(ctx, provider)
 			pass.Changed += int64(batch.Changed)
@@ -212,8 +230,15 @@ func finalizeBackfillAttempt(ctx context.Context, store *rawcheckpoint.Store, ru
 // terminalBackfillFailure names a failure that repeating the run cannot clear.
 // A lookup error leaves the attempt's own failure in place.
 func terminalBackfillFailure(ctx context.Context, store *rawcheckpoint.Store, runID string) string {
-	if rejected, err := store.BackfillRejected(ctx, runID); err == nil && rejected {
-		return "rejected"
+	if blocks, err := store.BackfillBlocks(ctx, runID); err == nil {
+		switch {
+		case blocks.CatalogFull > 0:
+			return string(rawcheckpoint.GenerationFailureCatalogFull)
+		case blocks.Rejected > 0:
+			return "rejected"
+		case blocks.ParentConflicts > 0:
+			return string(rawcheckpoint.GenerationFailureParentReceiptConflict)
+		}
 	}
 	if current, err := store.BackfillProgress(ctx, runID); err == nil && current.Failures["capture_lost"] > 0 {
 		return "capture_lost"

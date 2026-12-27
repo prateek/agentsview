@@ -1610,6 +1610,8 @@ const sessionTrashedQuery = `SELECT EXISTS (
 	)
 )`
 
+const sessionHiddenQuery = `SELECT (` + sessionExcludedQuery + `) OR (` + sessionTrashedQuery + `)`
+
 // IsSessionTrashed includes pages covered by a legacy whole-thread trash action.
 func (db *DB) IsSessionTrashed(ctx context.Context, id string) bool {
 	var n int
@@ -7377,6 +7379,12 @@ func (db *DB) RestoreSessionIDs(ctx context.Context, id string) ([]string, error
 			return nil, err
 		}
 		if err := invalidateRestoredArchiveSourceTx(ctx, tx, id); err != nil {
+			return nil, err
+		}
+		// S3 may have advanced while this row was hidden. Fence any in-flight
+		// parse and force a refresh even when the observed head is unchanged.
+		if _, err := tx.ExecContext(ctx, `UPDATE s3_reader_sources SET target='restored:'||lower(hex(randomblob(8)))
+			WHERE (machine,source) IN (SELECT machine,source FROM s3_reader_sessions WHERE session_id=?)`, id); err != nil {
 			return nil, err
 		}
 		// Restoring a selected file ends the earlier whole-thread trash action.

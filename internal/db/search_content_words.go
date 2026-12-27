@@ -2078,12 +2078,9 @@ func (db *DB) searchContentWords(
 	if exact {
 		matches, err = searchWithSubstringCandidates(ctx, db, f, [][]string{{f.Pattern}}, search)
 	} else {
-		snapshot, snapshotErr := db.BeginMessageSnapshot(ctx)
-		if snapshotErr != nil {
-			return ContentSearchPage{}, snapshotErr
-		}
-		matches, err = search(snapshot.tx, substringCandidateFilters{})
-		_ = snapshot.Close()
+		matches, err = db.contentSnapshot(ctx, func(tx *sql.Tx) ([]ContentMatch, error) {
+			return search(tx, substringCandidateFilters{})
+		})
 	}
 	if err != nil {
 		return ContentSearchPage{}, err

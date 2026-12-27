@@ -346,7 +346,7 @@ func (db *DB) WriteSessionBatchAtomic(ctx context.Context,
 }
 
 func (db *DB) writeSessionBatchAtomic(ctx context.Context, writes []SessionBatchWrite,
-	prepare func(context.Context, *sql.Tx) error,
+	prepare func(context.Context, *sql.Tx) ([]SessionBatchWrite, error),
 	beforeCommit ...func() error,
 ) (SessionBatchResult, error) {
 	var result SessionBatchResult
@@ -366,7 +366,8 @@ func (db *DB) writeSessionBatchAtomic(ctx context.Context, writes []SessionBatch
 	}
 	defer func() { _ = tx.Rollback() }()
 	if prepare != nil {
-		if err := prepare(ctx, tx); err != nil {
+		writes, err = prepare(ctx, tx)
+		if err != nil {
 			return result, err
 		}
 	}

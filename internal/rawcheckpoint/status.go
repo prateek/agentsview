@@ -22,20 +22,31 @@ type ClientSourceStatus struct {
 	UpdatedAt        time.Time        `json:"updated_at"`
 }
 
+// RejectionStatus identifies an omitted source without exposing its path.
+type RejectionStatus struct {
+	Provider         parser.AgentType `json:"provider"`
+	ConfiguredRootID string           `json:"configured_root_id"`
+	SourceID         string           `json:"source_id"`
+	Reason           CaptureRejection `json:"reason"`
+}
+
 // ClientStatus is the local, content-free operational state of raw sync.
 type ClientStatus struct {
-	DeviceID                string               `json:"device_id"`
-	LastCaptureAt           *time.Time           `json:"last_capture_at,omitempty"`
-	LastAcceptedAt          *time.Time           `json:"last_accepted_at,omitempty"`
-	OldestPendingCapturedAt *time.Time           `json:"oldest_pending_captured_at,omitempty"`
-	PendingGenerations      int                  `json:"pending_generations"`
-	PendingObjects          int                  `json:"pending_objects"`
-	PendingObjectBytes      int64                `json:"pending_object_bytes"`
-	Outbox                  OutboxUsage          `json:"outbox"`
-	RetryAt                 *time.Time           `json:"retry_at,omitempty"`
-	PermanentFailures       int                  `json:"permanent_failures"`
-	Sources                 []ClientSourceStatus `json:"sources,omitempty"`
-	Coverage                []CoverageState      `json:"coverage,omitempty"`
+	DeviceID                string                         `json:"device_id"`
+	LastCaptureAt           *time.Time                     `json:"last_capture_at,omitempty"`
+	LastAcceptedAt          *time.Time                     `json:"last_accepted_at,omitempty"`
+	OldestPendingCapturedAt *time.Time                     `json:"oldest_pending_captured_at,omitempty"`
+	PendingGenerations      int                            `json:"pending_generations"`
+	PendingObjects          int                            `json:"pending_objects"`
+	PendingObjectBytes      int64                          `json:"pending_object_bytes"`
+	Outbox                  OutboxUsage                    `json:"outbox"`
+	RetryAt                 *time.Time                     `json:"retry_at,omitempty"`
+	PermanentFailures       int                            `json:"permanent_failures"`
+	UploadFailures          map[GenerationFailureClass]int `json:"upload_failures,omitempty"`
+	RejectedSources         int                            `json:"rejected_sources,omitzero"`
+	Rejections              []RejectionStatus              `json:"rejections,omitempty"`
+	Sources                 []ClientSourceStatus           `json:"sources,omitempty"`
+	Coverage                []CoverageState                `json:"coverage,omitempty"`
 }
 
 // ClientStatus reads a consistent operational snapshot without exposing local
@@ -133,11 +144,13 @@ func (s *Store) readClientStatus(
 		return ClientStatus{}, fmt.Errorf("rawcheckpoint: read object status: %w", err)
 	}
 	if schema >= 3 {
-		err = tx.QueryRowContext(ctx, `SELECT count(*) FROM outbox_generations
-			WHERE blocked = 1 AND error_class = ?`, string(GenerationFailurePermanent),
-		).Scan(&status.PermanentFailures)
-		if err != nil {
-			return ClientStatus{}, fmt.Errorf("rawcheckpoint: read permanent failures: %w", err)
+		if err := status.readUploadFailures(ctx, tx); err != nil {
+			return ClientStatus{}, fmt.Errorf("rawcheckpoint: read upload failures: %w", err)
+		}
+	}
+	if schema >= 5 && includeDetails {
+		if err := status.readRejections(ctx, tx); err != nil {
+			return ClientStatus{}, fmt.Errorf("rawcheckpoint: read capture rejections: %w", err)
 		}
 	}
 	if includeDetails {
@@ -159,6 +172,57 @@ func (s *Store) readClientStatus(
 		return ClientStatus{}, fmt.Errorf("rawcheckpoint: commit status snapshot: %w", err)
 	}
 	return status, nil
+}
+
+func (s *ClientStatus) readUploadFailures(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(ctx, `SELECT error_class, count(*), sum(blocked)
+		FROM outbox_generations WHERE state IN ('queued','finalized')
+		AND error_class != '' GROUP BY error_class`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var class GenerationFailureClass
+		var count, blocked int
+		if err := rows.Scan(&class, &count, &blocked); err != nil {
+			return err
+		}
+		switch class {
+		case GenerationFailureTransient, GenerationFailurePermanent, GenerationFailureParentReceiptConflict,
+			GenerationFailureCatalogFull, GenerationFailureAuthorization:
+		default:
+			class = "unknown"
+		}
+		s.PermanentFailures += blocked
+		if s.UploadFailures == nil {
+			s.UploadFailures = make(map[GenerationFailureClass]int)
+		}
+		s.UploadFailures[class] += count
+	}
+	return rows.Err()
+}
+
+func (s *ClientStatus) readRejections(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(ctx, `SELECT provider, configured_root_id, source_key, reason
+		FROM raw_coverage_failures ORDER BY provider, configured_root_id, source_key`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var item RejectionStatus
+		var key string
+		if err := rows.Scan(&item.Provider, &item.ConfiguredRootID, &key, &item.Reason); err != nil {
+			return err
+		}
+		if item.Reason.valid() {
+			item.SourceID = opaqueSourceStatusID(item.Provider, item.ConfiguredRootID, key)
+			s.Rejections = append(s.Rejections, item)
+		}
+	}
+	s.RejectedSources = len(s.Rejections)
+	return rows.Err()
 }
 
 func clientLastCaptureAt(

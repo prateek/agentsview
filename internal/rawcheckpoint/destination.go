@@ -4,8 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"net/url"
 	"strings"
+
+	"go.kenn.io/agentsview/internal/httputil"
 )
 
 var (
@@ -26,13 +27,17 @@ func (s *Store) EnsureDestination(ctx context.Context, destination string) error
 }
 
 func normalizeDestination(destination string) (string, error) {
-	u, err := url.Parse(strings.TrimRight(strings.TrimSpace(destination), "/"))
-	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") ||
-		u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+	u, err := httputil.ParseDestination(strings.TrimRight(strings.TrimSpace(destination), "/"))
+	if err != nil {
 		return "", errors.New("rawcheckpoint: server URL is invalid")
 	}
-	u.Host = strings.ToLower(u.Host)
 	return u.String(), nil
+}
+
+// Earlier checkpoints and resumable runs retained explicit default ports.
+func sameDestination(stored, canonical string) bool {
+	normalized, err := normalizeDestination(stored)
+	return err == nil && normalized == canonical
 }
 
 func ensureDestinationConn(ctx context.Context, conn *sql.Conn, destination string) error {
@@ -40,7 +45,7 @@ func ensureDestinationConn(ctx context.Context, conn *sql.Conn, destination stri
 	if err := conn.QueryRowContext(ctx, `SELECT destination FROM outbox_config WHERE id=1`).Scan(&stored); err != nil {
 		return err
 	}
-	if stored == destination {
+	if sameDestination(stored, destination) {
 		return nil
 	}
 	if stored != "" {
@@ -72,7 +77,7 @@ func (s *Store) CheckDestination(ctx context.Context, destination string) error 
 	if stored == "" {
 		return ErrDestinationUnknown
 	}
-	if destination != stored {
+	if !sameDestination(stored, destination) {
 		return ErrDestinationMismatch
 	}
 	return nil

@@ -9,6 +9,8 @@ export interface DbSearchResult {
   ordinal: number;
   project: string;
   rank: number;
+  /** Exact versioned S3 manifest that supplied this result. Pass to session materialize --expected-manifest. */
+  s3_manifest_id?: string;
   session_ended_at: string;
   session_id: string;
   snippet: string;

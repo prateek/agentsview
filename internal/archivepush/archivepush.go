@@ -17,6 +17,7 @@ import (
 
 	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/db"
+	"go.kenn.io/agentsview/internal/s3reader"
 	"go.kenn.io/agentsview/internal/storage"
 	syncpkg "go.kenn.io/agentsview/internal/sync"
 )
@@ -29,6 +30,10 @@ var ErrS3Reader = errors.New("replica push is disabled for archives with S3 read
 func CheckReplicaSource(ctx context.Context, cfg config.Config, database *db.DB) error {
 	if len(cfg.S3Readers) > 0 {
 		return ErrS3Reader
+	}
+	// A direct push or watch can ingest local files after this check.
+	if err := s3reader.ValidateRoots(ctx, cfg); err != nil {
+		return errors.Join(ErrS3Reader, err)
 	}
 	retained, err := database.HasS3Readers(ctx)
 	if err != nil {

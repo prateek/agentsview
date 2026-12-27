@@ -373,6 +373,7 @@ type SearchResult struct {
 	// WebURL is a client-derived browser link, never persisted.
 	WebURL         string   `json:"web_url,omitempty"`
 	SessionID      string   `json:"session_id"`
+	S3ManifestID   string   `json:"s3_manifest_id,omitempty" doc:"Exact versioned S3 manifest that supplied this result. Pass to session materialize --expected-manifest."`
 	Project        string   `json:"project"`
 	Agent          string   `json:"agent"`
 	Machine        string   `json:"machine"`
@@ -529,7 +530,7 @@ func (db *DB) searchVersion(ctx context.Context, cjk bool) string {
 	if cjk {
 		fingerprint = simpleFTSRuntimeConfig.fingerprint
 	}
-	return fmt.Sprintf("rank-v3|%s|%s|%s", id, token, fingerprint)
+	return fmt.Sprintf("rank-v4|%s|%s|%s", id, token, fingerprint)
 }
 
 // Private FTS delimiters have the same byte lengths as their rendered tags.
@@ -1032,7 +1033,8 @@ func (db *DB) searchAttempt(
 		SELECT session_id, project, agent, machine, name,
 			session_ended_at, ordinal,
 			CASE WHEN image_rowid IS NOT NULL THEN (%s) WHEN best_rowid IS NULL THEN snippet ELSE (%s) END AS snippet,
-			rank, match_pos
+			rank, match_pos,
+			CASE WHEN instr(session_id, '~') THEN (SELECT file_path FROM sessions WHERE id = page.session_id) END
 		FROM page
 		ORDER BY %s`,
 		withSQL,
@@ -1058,14 +1060,16 @@ func (db *DB) searchAttempt(
 	for rows.Next() {
 		var r SearchResult
 		var matchPos int
+		var path sql.NullString
 		if err := rows.Scan(
 			&r.SessionID, &r.Project, &r.Agent, &r.Machine, &r.Name,
 			&r.SessionEndedAt, &r.Ordinal,
-			&r.Snippet, &r.Rank, &matchPos,
+			&r.Snippet, &r.Rank, &matchPos, &path,
 		); err != nil {
 			return SearchPage{}, false, false,
 				fmt.Errorf("scanning result: %w", err)
 		}
+		_, r.S3ManifestID, _ = ParseS3SessionPath(r.Machine, path.String)
 		// Name matches have no highlight to center a window around.
 		if r.Ordinal != -1 {
 			if literal && !strings.Contains(r.Snippet, snippetOpen) {

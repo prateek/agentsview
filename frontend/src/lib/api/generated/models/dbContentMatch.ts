@@ -30,6 +30,8 @@ export interface DbContentMatch {
   project: string;
   relationship?: string;
   role: string;
+  /** Exact versioned S3 manifest that supplied this result. Pass to session materialize --expected-manifest. */
+  s3_manifest_id?: string;
   score?: number;
   session_id: string;
   snippet: string;

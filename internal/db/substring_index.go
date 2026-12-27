@@ -598,39 +598,34 @@ func substringIndexDropped(err error) bool {
 
 // searchWithSubstringCandidates chooses index filters for literals and runs
 // search with them in the same snapshot. A missing index is retried as a scan.
-func searchWithSubstringCandidates[T any](
+func searchWithSubstringCandidates(
 	ctx context.Context, db *DB, f ContentSearchFilter, groups [][]string,
-	search func(*sql.Tx, substringCandidateFilters) (T, error),
-) (T, error) {
+	search func(*sql.Tx, substringCandidateFilters) ([]ContentMatch, error),
+) ([]ContentMatch, error) {
 	return searchWithSubstringProbe(ctx, db, f, groups, nil, search)
 }
 
-func searchWithSubstringProbe[T any](
+func searchWithSubstringProbe(
 	ctx context.Context, db *DB, f ContentSearchFilter, groups [][]string,
-	probe func(*sql.Tx) (T, bool, error),
-	search func(*sql.Tx, substringCandidateFilters) (T, error),
-) (T, error) {
-	attempt := func() (T, error) {
-		snapshot, err := db.BeginMessageSnapshot(ctx)
-		if err != nil {
-			var zero T
-			return zero, err
-		}
-		defer func() { _ = snapshot.Close() }()
+	probe func(*sql.Tx) ([]ContentMatch, bool, error),
+	search func(*sql.Tx, substringCandidateFilters) ([]ContentMatch, error),
+) ([]ContentMatch, error) {
+	attempt := func(tx *sql.Tx) ([]ContentMatch, error) {
 		if probe != nil {
-			out, done, err := probe(snapshot.tx)
+			out, done, err := probe(tx)
 			if err != nil || done {
 				return out, err
 			}
 		}
-		candidates, err := db.substringCandidates(ctx, snapshot.tx, f, groups, substringMaterializeLimit, toolSubstringCandidateLimit, toolSubstringInitialLimit)
+		candidates, err := db.substringCandidates(ctx, tx, f, groups, substringMaterializeLimit, toolSubstringCandidateLimit, toolSubstringInitialLimit)
 		if err != nil {
-			var zero T
-			return zero, err
+			return nil, err
 		}
-		return search(snapshot.tx, candidates)
+		return search(tx, candidates)
 	}
-	return retryWhenSubstringIndexDropped(attempt)
+	return retryWhenSubstringIndexDropped(func() ([]ContentMatch, error) {
+		return db.contentSnapshot(ctx, attempt)
+	})
 }
 
 // retryWhenSubstringIndexDropped runs attempt, and runs it once more when it

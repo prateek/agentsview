@@ -33353,9 +33353,12 @@ type DBCompactEstimate struct {
 type DBCompactResult = db.CompactResult
 
 type DBConceptEvidence struct {
-	Concept            string  `json:"concept" validate:"required"`
-	Ordinal            int64   `json:"ordinal"`
-	OrdinalRange       []int64 `json:"ordinal_range" validate:"required"`
+	Concept      string  `json:"concept" validate:"required"`
+	Ordinal      int64   `json:"ordinal"`
+	OrdinalRange []int64 `json:"ordinal_range" validate:"required"`
+
+	// S3ManifestID Exact versioned S3 manifest that supplied this evidence.
+	S3ManifestID       *string `json:"s3_manifest_id,omitempty"`
 	Score              float64 `json:"score"`
 	Snippet            string  `json:"snippet" validate:"required"`
 	TranscriptRevision *string `json:"transcript_revision,omitempty"`
@@ -33399,17 +33402,20 @@ type DBContentMatch struct {
 	Machine  string `json:"machine" validate:"required"`
 
 	// MatchedWords Number of retained query words the match holds in ranked word search; unquoted stop words are dropped, except in default SQLite searches containing Chinese, Japanese, or Korean text. Zero for other searches.
-	MatchedWords    int64    `json:"matched_words"`
-	Ordinal         int64    `json:"ordinal"`
-	OrdinalRange    []int64  `json:"ordinal_range" validate:"required"`
-	Outcome         *string  `json:"outcome,omitempty"`
-	ParentSessionID *string  `json:"parent_session_id,omitempty"`
-	Project         string   `json:"project" validate:"required"`
-	Relationship    *string  `json:"relationship,omitempty"`
-	Role            string   `json:"role" validate:"required"`
-	Score           *float64 `json:"score,omitempty"`
-	SessionID       string   `json:"session_id" validate:"required"`
-	Snippet         string   `json:"snippet" validate:"required"`
+	MatchedWords    int64   `json:"matched_words"`
+	Ordinal         int64   `json:"ordinal"`
+	OrdinalRange    []int64 `json:"ordinal_range" validate:"required"`
+	Outcome         *string `json:"outcome,omitempty"`
+	ParentSessionID *string `json:"parent_session_id,omitempty"`
+	Project         string  `json:"project" validate:"required"`
+	Relationship    *string `json:"relationship,omitempty"`
+	Role            string  `json:"role" validate:"required"`
+
+	// S3ManifestID Exact versioned S3 manifest that supplied this result. Pass to session materialize --expected-manifest.
+	S3ManifestID *string  `json:"s3_manifest_id,omitempty"`
+	Score        *float64 `json:"score,omitempty"`
+	SessionID    string   `json:"session_id" validate:"required"`
+	Snippet      string   `json:"snippet" validate:"required"`
 
 	// SourceMachines Contributing hosted device machine IDs; omitted for sessions without hosted provenance.
 	SourceMachines     []string `json:"source_machines,omitempty"`

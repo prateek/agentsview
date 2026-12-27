@@ -26,18 +26,15 @@ func Progress(ctx context.Context, cfg config.Config, database *db.DB) (map[stri
 }
 
 // RefreshAll gives each reader a separate time budget and reports partial progress.
-func RefreshAll(ctx context.Context, cfg config.Config, database *db.DB, engine *sync.Engine, emitter sync.Emitter) ([]Report, error) {
+func RefreshAll(ctx context.Context, cfg config.Config, database *db.DB) ([]Report, error) {
 	var reports []Report
 	var failures []error
 	for _, source := range cfg.S3Readers {
 		if ctx.Err() != nil {
 			return reports, ctx.Err()
 		}
-		report, err := Refresh(ctx, cfg, source, database, engine)
+		report, err := Refresh(ctx, cfg, source, database, nil)
 		reports = append(reports, report)
-		if report.Indexed > 0 && emitter != nil {
-			emitter.Emit("sessions")
-		}
 		if err != nil {
 			failures = append(failures, fmt.Errorf("S3 reader %q: %w", source.Name, err))
 		}
@@ -45,29 +42,47 @@ func RefreshAll(ctx context.Context, cfg config.Config, database *db.DB, engine 
 	return reports, errors.Join(failures...)
 }
 
-// Ingestion supplies the running provider roots and idle state.
+// Ingestion supplies live provider roots and accounts for polls deferred by idle.
 type Ingestion interface {
-	Active() bool
 	Config() config.Config
+	S3Ready(name string) <-chan struct{}
+	S3Finished(name string, success bool)
 }
 
-// Job follows configured archives while local ingestion is enabled.
-func Job(ingestion Ingestion, database *db.DB, engine *sync.Engine, emitter sync.Emitter, beginWork func() (func(), bool)) poller.Job {
-	return poller.Job{Name: "s3-archive-readers", Interval: 5 * time.Minute, Jitter: 15 * time.Second, RunAtStart: true, Run: func(ctx context.Context) error {
-		if !ingestion.Active() {
-			return nil
-		}
-		done, ok := beginWork()
-		if !ok {
-			return nil
-		}
-		defer done()
-		_, err := RefreshAll(ctx, ingestion.Config(), database, engine, emitter)
-		// Scheduler errors can reach logs. Keep object identifiers, paths
-		// and provider diagnostics in the explicit local refresh only.
-		if err != nil && ctx.Err() == nil {
-			return errors.New("S3 archive refresh incomplete, run source raw s3-status to inspect progress")
-		}
-		return ctx.Err()
-	}}
+// Jobs gives each subscription its own cooldown and retry schedule. Limit
+// catalogs in flight without forcing all readers to wait for one slow bucket.
+func Jobs(ingestion Ingestion, database *db.DB, engine *sync.Engine, emitter sync.Emitter, beginWork func() (func(), bool)) []poller.Job {
+	slots := make(chan struct{}, 2)
+	var jobs []poller.Job
+	for _, source := range ingestion.Config().S3Readers {
+		jobs = append(jobs, poller.Job{
+			Name: "s3-archive-reader-" + source.Name, Interval: 5 * time.Minute,
+			Jitter: 15 * time.Second, RunAtStart: true,
+			Ready: func() <-chan struct{} { return ingestion.S3Ready(source.Name) },
+			Run: func(ctx context.Context) error {
+				select {
+				case slots <- struct{}{}:
+					defer func() { <-slots }()
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				done, ok := beginWork()
+				if !ok {
+					return context.Canceled
+				}
+				defer done()
+				report, err := Refresh(ctx, ingestion.Config(), source, database, engine)
+				ingestion.S3Finished(source.Name, err == nil)
+				if report.Indexed > 0 && emitter != nil {
+					emitter.Emit("sessions")
+				}
+				if err != nil && ctx.Err() == nil {
+					// Never send storage diagnostics or object IDs to the daemon log.
+					return fmt.Errorf("%s, run agentsview source raw s3-status --health", report.Warning())
+				}
+				return ctx.Err()
+			},
+		})
+	}
+	return jobs
 }

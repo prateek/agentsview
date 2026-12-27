@@ -66,7 +66,7 @@ func newSessionMaterializeCommand() *cobra.Command {
 					return errors.New("--expected-manifest requires a versioned S3 session")
 				}
 				if indexed != expectedManifest {
-					return errors.New("indexed S3 revision changed since selection. Run agentsview source raw s3-status and select again")
+					return errors.New("indexed S3 revision changed since selection. Search again and use s3_manifest_id from the selected match")
 				}
 			}
 			result, err := sessionmaterialize.MaterializeWithDB(cmd.Context(), cfg, database, session, cwd)
@@ -81,7 +81,7 @@ func newSessionMaterializeCommand() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&cwd, "cwd", "", "Existing local checkout for the resumed session")
-	cmd.Flags().StringVar(&expectedManifest, "expected-manifest", "", "Require this exact indexed S3 manifest ID from source raw s3-status")
+	cmd.Flags().StringVar(&expectedManifest, "expected-manifest", "", "Require the exact s3_manifest_id from session search --json")
 	return cmd
 }
 

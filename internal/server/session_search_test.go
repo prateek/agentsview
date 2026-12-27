@@ -20,6 +20,39 @@ import (
 	"go.kenn.io/agentsview/internal/service"
 )
 
+func TestS3ManifestOnSearchWire(t *testing.T) {
+	t.Parallel()
+	te := setup(t)
+	te.requireFTS(t)
+	source, manifest := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	te.seedSession(t, "test~remote", "example", 2, func(s *db.Session) {
+		s.FilePath = new(db.S3SessionPath(s.Machine, source, manifest))
+	})
+	te.seedSession(t, "local", "example", 2)
+	for _, id := range []string{"test~remote", "local"} {
+		te.seedMessages(t, id, 2, func(i int, m *db.Message) {
+			if i == 0 {
+				m.Content = "needle"
+				m.ContentLength = len(m.Content)
+			}
+		})
+	}
+	type hit struct {
+		ID       string  `json:"session_id"`
+		Manifest *string `json:"s3_manifest_id"`
+	}
+	for _, path := range []string{"/api/v1/search?q=needle", "/api/v1/search/content?pattern=needle"} {
+		w := te.get(t, path)
+		assertStatus(t, w, http.StatusOK)
+		page := decode[struct {
+			Results []hit `json:"results"`
+			Matches []hit `json:"matches"`
+		}](t, w)
+		assert.ElementsMatch(t, []hit{{ID: "test~remote", Manifest: &manifest}, {ID: "local"}}, append(page.Results, page.Matches...))
+		assert.NotContains(t, w.Body.String(), source)
+	}
+}
+
 func TestHandleSearchSession(t *testing.T) {
 	t.Parallel()
 

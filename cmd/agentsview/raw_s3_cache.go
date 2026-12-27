@@ -2,9 +2,7 @@ package main
 
 import (
 	"context"
-	"encoding/json/v2"
 	"errors"
-	"fmt"
 	"os"
 	"time"
 
@@ -41,7 +39,8 @@ func newRawS3Cache(evict bool) *cobra.Command {
 		if cmd.Flags().Changed("manifest") && manifest == "" {
 			return errors.New("--manifest cannot be empty")
 		}
-		ctx := cmd.Context()
+		ctx, stop := rawS3Context(cmd.Context())
+		defer stop()
 		open := openRawS3
 		if evict {
 			open = openRawS3Verifier
@@ -66,12 +65,7 @@ func printCacheResults(cmd *cobra.Command, results []raws3.CacheResult, runErr e
 	if len(results) == 0 && runErr != nil {
 		return runErr
 	}
-	data, err := json.Marshal(results)
-	if err != nil {
-		return errors.Join(runErr, err)
-	}
-	_, err = fmt.Fprintln(cmd.OutOrStdout(), string(data))
-	return errors.Join(runErr, err)
+	return errors.Join(runErr, writeArchiveJSON(cmd.OutOrStdout(), results))
 }
 
 func openRawS3Verifier(ctx context.Context, bucket string, insecure bool) (*raws3.Store, string, error) {

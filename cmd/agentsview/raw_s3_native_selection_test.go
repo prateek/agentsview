@@ -9,10 +9,12 @@ import (
 	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/agentsview/internal/config"
+	"go.kenn.io/agentsview/internal/nativeevict"
 	"go.kenn.io/agentsview/internal/parser"
 	"go.kenn.io/agentsview/internal/rawcapture"
 	"go.kenn.io/agentsview/internal/rawcheckpoint"
 	"go.kenn.io/agentsview/internal/raws3"
+	"go.kenn.io/agentsview/internal/rawselection"
 	"go.kenn.io/agentsview/internal/rawsync"
 )
 
@@ -41,7 +43,7 @@ func TestSelectNativeFiles(t *testing.T) {
 	}
 	const device = "example-writer"
 	names := []string{"claude", "codex"}
-	selected, err := selectRawSyncBackfillProviders(cfg, names)
+	selected, err := rawselection.Backfill(t.Context(), cfg, names)
 	require.NoError(t, err)
 	checkpoint, err := rawcheckpoint.Open(ctx, rawSyncCheckpointPath(home))
 	require.NoError(t, err)
@@ -65,8 +67,10 @@ func TestSelectNativeFiles(t *testing.T) {
 		require.NoError(t, err)
 		revisions = append(revisions, raws3.Revision{ID: id, Generation: 1, Latest: true, Manifest: m})
 	}
+	selector, err := nativeevict.NewSelector(ctx, checkpoint, device, revisions)
+	require.NoError(t, err)
 	selectBoth := func() []nativeCandidate {
-		candidates, err := selectNativeFiles(ctx, cfg, names, device, revisions)
+		candidates, err := selectNativeFiles(ctx, cfg, names, selector, "")
 		require.NoError(t, err)
 		require.Len(t, candidates, 2)
 		return candidates
@@ -75,7 +79,7 @@ func TestSelectNativeFiles(t *testing.T) {
 		require.Empty(t, candidate.Reason)
 		require.Equal(t, revisions[i].ID, candidate.Revision.ID)
 	}
-	_, err = selectNativeFiles(ctx, cfg, names, "another-device", revisions)
+	_, err = nativeevict.NewSelector(ctx, checkpoint, "another-device", revisions)
 	require.Error(t, err)
 
 	cfg.InstallationID = "writer"
@@ -96,7 +100,17 @@ func TestSelectNativeFiles(t *testing.T) {
 	} {
 		require.NoError(t, os.WriteFile(path, []byte(contents+"\n"), 0o600))
 	}
-	pinned, err := selectNativeFiles(ctx, cfg, names, device, revisions)
+	// A dependency created between initial selection and targeted
+	// recheck must pin its parent even if the child has no receipt.
+	for _, parent := range []string{chat, rollout} {
+		resolved, err := filepath.EvalSymlinks(parent)
+		require.NoError(t, err)
+		rechecked, err := selectNativeFiles(ctx, cfg, names, selector, resolved)
+		require.NoError(t, err)
+		require.Len(t, rechecked, 1)
+		require.Equal(t, "shared dependency", rechecked[0].Reason)
+	}
+	pinned, err := selectNativeFiles(ctx, cfg, names, selector, "")
 	require.NoError(t, err)
 	require.Len(t, pinned, 4)
 	for _, c := range pinned {
@@ -116,7 +130,7 @@ func TestSelectNativeFiles(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, encoder.Close()) })
 	metadata := []byte(`{"type":"session_meta","payload":{"id":"` + child + `","thread_source":"subagent","parent_thread_id":"` + thread + `"}}` + "\n")
 	require.NoError(t, os.WriteFile(childPath+".zst", encoder.EncodeAll(metadata, nil), 0o600))
-	withSibling, err := selectNativeFiles(ctx, cfg, names, device, revisions)
+	withSibling, err := selectNativeFiles(ctx, cfg, names, selector, "")
 	require.NoError(t, err)
 	require.Len(t, withSibling, 3)
 	require.Equal(t, "shared dependency", withSibling[1].Reason)
@@ -124,10 +138,14 @@ func TestSelectNativeFiles(t *testing.T) {
 	require.NoError(t, os.Remove(childPath+".zst"))
 	require.NoError(t, os.Remove(childPath))
 	revisions[0].Generation++
+	selector, err = nativeevict.NewSelector(ctx, checkpoint, device, revisions)
+	require.NoError(t, err)
 	got := selectBoth()
 	require.NotEmpty(t, got[0].Reason)
 	require.Empty(t, got[1].Reason)
 	revisions[0].Generation--
+	selector, err = nativeevict.NewSelector(ctx, checkpoint, device, revisions)
+	require.NoError(t, err)
 
 	require.NoError(t, os.Mkdir(strings.TrimSuffix(chat, ".jsonl"), 0o700))
 	got = selectBoth()
@@ -138,7 +156,7 @@ func TestSelectNativeFiles(t *testing.T) {
 	require.NotEmpty(t, got[1].Reason)
 
 	cfg.AgentDirs[parser.AgentCodex] = []string{filepath.Join(home, "missing")}
-	candidates, err := selectNativeFiles(ctx, cfg, names, device, revisions)
+	candidates, err := selectNativeFiles(ctx, cfg, names, selector, "")
 	require.Error(t, err)
 	require.Empty(t, candidates)
 }

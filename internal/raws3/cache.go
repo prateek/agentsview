@@ -7,12 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"time"
 
+	"go.kenn.io/agentsview/internal/httputil"
 	"go.kenn.io/agentsview/internal/rawsync"
 	"go.kenn.io/kit/atomicfile"
 )
@@ -131,6 +134,9 @@ func (c LocalCache) run(ctx context.Context, manifest string, policy *Retention)
 			result.Action, result.Reason = "keep", "pinned"
 		} else if rev, found := byID[id]; !found {
 			result.Action, result.Reason = "defer", "missing_manifest"
+			if state, err := inspectCacheUnit(ctx, filepath.Join(c.Directory, id)); err == nil && state.exists && !state.receipt {
+				result.Action, result.Reason = "absent", ""
+			}
 		} else {
 			c.process(ctx, rev, policy, &result)
 		}
@@ -150,7 +156,11 @@ func (c LocalCache) lock(ctx context.Context, create bool) (*os.File, error) {
 		return nil, err
 	}
 	marker := filepath.Join(c.Directory, cacheMarker)
-	value := fmt.Sprintf("agentsview-raw-cache-1\n%x\n", sha256.Sum256([]byte(c.Destination)))
+	destination, err := httputil.ParseDestination(c.Destination)
+	if err != nil {
+		return nil, err
+	}
+	value := cacheBinding(destination.String())
 	if create {
 		if err := os.Mkdir(c.Directory, 0o700); err == nil {
 			if err := atomicfile.WriteNew(marker, []byte(value), atomicfile.WithPrivate()); err != nil {
@@ -178,11 +188,39 @@ func (c LocalCache) lock(ctx context.Context, create bool) (*os.File, error) {
 		return nil, err
 	}
 	data, err := readCacheFile(ctx, marker, int64(len(value)))
-	if err != nil || string(data) != value {
+	if err != nil || (string(data) != value && !legacyCacheBinding(string(data), c.Destination, destination)) {
 		dir.Close()
 		return nil, errors.New("expected an AgentsView cache for this S3 destination")
 	}
+	if create && string(data) != value {
+		if err := atomicfile.WriteFile(marker, []byte(value), atomicfile.WithPrivate()); err != nil {
+			dir.Close()
+			return nil, err
+		}
+	}
 	return dir, nil
+}
+
+func cacheBinding(destination string) string {
+	return fmt.Sprintf("agentsview-raw-cache-1\n%x\n", sha256.Sum256([]byte(destination)))
+}
+
+// Legacy markers hashed the spelling supplied at creation. Match that
+// spelling or its explicit default-port form, preserving the bucket and mode.
+func legacyCacheBinding(marker, original string, canonical *url.URL) bool {
+	if marker == cacheBinding(original) {
+		return true
+	}
+	if canonical.Port() != "" {
+		return false
+	}
+	explicit := *canonical
+	if explicit.Scheme == "https" {
+		explicit.Host += ":443"
+	} else {
+		explicit.Host += ":80"
+	}
+	return marker == cacheBinding(explicit.String())
 }
 
 func readCacheFile(ctx context.Context, path string, limit int64) ([]byte, error) {
@@ -210,40 +248,40 @@ func (c LocalCache) process(ctx context.Context, rev Revision, policy *Retention
 	stage := filepath.Join(unit, "retiring")
 	receipt := filepath.Join(unit, "receipt.json")
 	result.Action, result.Reason = "defer", "invalid_local_state"
-	if policy == nil {
-		if err := os.Mkdir(unit, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
-			return
-		}
-	}
-	dir, err := os.Lstat(unit)
-	if err != nil || !dir.IsDir() || dir.Mode().Perm() != 0o700 {
-		return
-	}
-	installed, err := cacheDirectory(ctx, live)
+	state, err := inspectCacheUnit(ctx, unit)
 	if err != nil {
 		return
 	}
-	resuming, err := cacheDirectory(ctx, stage)
-	if err != nil || (installed && resuming) {
-		return
-	}
+	layout := layoutFor(rev.Manifest)
 	var record cacheReceipt
+	if state.receipt {
+		body, err := readCacheFile(ctx, receipt, maxCacheReceipt)
+		if err != nil || json.Unmarshal(body, &record) != nil || record.ManifestID != rev.ID ||
+			record.InstalledAt.IsZero() || len(record.Files) != len(layout.files) {
+			return
+		}
+		for name := range layout.files {
+			if _, ok := record.Files[name]; !ok {
+				return
+			}
+		}
+	}
 	if policy == nil {
-		if resuming {
+		if state.retiring {
 			result.Reason = "interrupted_eviction"
 			return
 		}
-		if installed {
-			result.Action, result.Reason = "keep", "already_installed"
+		if state.installed {
+			local, err := layout.inspect(ctx, live, false)
+			if err != nil || !local.matches(record, false) {
+				result.Reason = "local_changed"
+				return
+			}
+			result.Action, result.Reason, result.Bytes = "keep", "already_installed", local.bytes
 			return
 		}
 	} else {
-		body, err := readCacheFile(ctx, receipt, maxCacheReceipt)
-		if err != nil || json.Unmarshal(body, &record) != nil || record.ManifestID != rev.ID ||
-			record.InstalledAt.IsZero() || len(record.Files) != len(rev.Manifest.Entries) {
-			return
-		}
-		if !installed && !resuming {
+		if !state.installed && !state.retiring {
 			result.Action, result.Reason = "absent", ""
 			return
 		}
@@ -265,22 +303,26 @@ func (c LocalCache) process(ctx context.Context, rev Revision, policy *Retention
 	if err != nil {
 		return
 	}
-	defer os.RemoveAll(tmp)
-	fresh := filepath.Join(tmp, "tree")
+	defer func() {
+		if err := os.RemoveAll(tmp); err != nil {
+			result.Action, result.Reason = "defer", "cleanup_failed"
+		}
+	}()
+	fresh := filepath.Join(tmp, "data")
 	report, err := c.Reader.restoreRevisions(ctx, fresh, []Revision{rev})
 	if err != nil || !report.Verified || report.Tombstones != 0 || report.Files == 0 ||
 		report.Files != len(rev.Manifest.Entries) || !slices.Equal(report.Selections, []string{rev.ID}) {
 		result.Reason = "restore_failed"
 		return
 	}
-	proof, err := inspectCopy(ctx, fresh, true)
+	proof, err := layout.inspect(ctx, fresh, true)
 	if err != nil || len(proof.files) != report.Files {
 		result.Reason = "restore_failed"
 		return
 	}
 	if policy == nil {
 		record = cacheReceipt{ManifestID: rev.ID, InstalledAt: time.Now().UTC(), Files: proof.files}
-		if err := record.install(ctx, receipt, fresh, live); err != nil {
+		if err := record.install(ctx, tmp, unit, state.exists); err != nil {
 			result.Reason = "install_failed"
 			return
 		}
@@ -288,11 +330,11 @@ func (c LocalCache) process(ctx context.Context, rev Revision, policy *Retention
 		return
 	}
 	path := live
-	if resuming {
+	if state.retiring {
 		path = stage
 	}
-	local, err := inspectCopy(ctx, path, false)
-	if err != nil || !local.matches(proof, record, resuming) {
+	local, err := layout.inspect(ctx, path, false)
+	if err != nil || !local.matches(record, state.retiring) {
 		result.Reason = "local_changed"
 		return
 	}
@@ -301,7 +343,7 @@ func (c LocalCache) process(ctx context.Context, rev Revision, policy *Retention
 		result.Action, result.Reason = "eligible", ""
 		return
 	}
-	if !resuming {
+	if !state.retiring {
 		if ctx.Err() != nil || atomicfile.RenameNoReplace(live, stage) != nil {
 			result.Reason = "staging_failed"
 			return
@@ -313,8 +355,8 @@ func (c LocalCache) process(ctx context.Context, rev Revision, policy *Retention
 		result.Reason = "staging_failed"
 		return
 	}
-	staged, err := inspectCopy(ctx, stage, false)
-	if err != nil || !staged.matches(proof, record, resuming) || !staged.matches(local, record, false) {
+	staged, err := layout.inspect(ctx, stage, false)
+	if err != nil || !maps.Equal(staged.files, local.files) || !slices.Equal(staged.dirs, local.dirs) {
 		result.Reason = "staged_copy_changed"
 		return
 	}
@@ -325,33 +367,66 @@ func (c LocalCache) process(ctx context.Context, rev Revision, policy *Retention
 	result.Action, result.Reason = "evicted", ""
 }
 
-func cacheDirectory(ctx context.Context, path string) (bool, error) {
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-	info, err := os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	}
-	if err != nil || !info.IsDir() {
-		return false, errors.New("unsafe cache entry")
-	}
-	return true, nil
+type cacheUnit struct {
+	exists, receipt, installed, retiring bool
 }
 
-func (r cacheReceipt) install(ctx context.Context, receipt, fresh, live string) error {
+// Older builds could leave a completely empty unit after a failed download.
+// Any other existing unit must have a receipt and only recognized members.
+func inspectCacheUnit(ctx context.Context, unit string) (cacheUnit, error) {
+	var state cacheUnit
+	if err := ctx.Err(); err != nil {
+		return state, err
+	}
+	dir, err := os.Lstat(unit)
+	if errors.Is(err, os.ErrNotExist) {
+		return state, nil
+	}
+	if err != nil || !dir.IsDir() || dir.Mode().Perm() != 0o700 {
+		return state, errors.New("expected a private cache unit")
+	}
+	state.exists = true
+	members, err := os.ReadDir(unit)
+	if err != nil {
+		return state, err
+	}
+	for _, member := range members {
+		switch {
+		case member.Name() == "receipt.json" && member.Type().IsRegular():
+			state.receipt = true
+		case member.Name() == "data" && member.IsDir():
+			state.installed = true
+		case member.Name() == "retiring" && member.IsDir():
+			state.retiring = true
+		default:
+			return state, errors.New("unknown cache unit member")
+		}
+	}
+	if len(members) > 0 && !state.receipt || state.installed && state.retiring {
+		return state, errors.New("incomplete cache unit")
+	}
+	return state, nil
+}
+
+func (r cacheReceipt) install(ctx context.Context, tmp, unit string, exists bool) error {
 	data, err := json.Marshal(r)
 	if err != nil || len(data) > maxCacheReceipt {
 		return errors.New("invalid cache receipt")
 	}
-	if err := atomicfile.WriteFile(receipt, data, atomicfile.WithPrivate()); err != nil {
+	// Publish a new unit as one directory. When restoring an evicted unit,
+	// retain its directory and publish the replacement receipt before data.
+	src, dest, parent := tmp, unit, tmp
+	if exists {
+		src, dest, parent = filepath.Join(tmp, "data"), filepath.Join(unit, "data"), unit
+	}
+	if err := atomicfile.WriteFile(filepath.Join(parent, "receipt.json"), data, atomicfile.WithPrivate()); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := atomicfile.RenameNoReplace(fresh, live); err != nil {
+	if err := atomicfile.RenameNoReplace(src, dest); err != nil {
 		return err
 	}
-	return atomicfile.SyncDir(filepath.Dir(live))
+	return atomicfile.SyncDir(filepath.Dir(dest))
 }

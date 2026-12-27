@@ -173,6 +173,7 @@ type ContentMatch struct {
 	// WebURL is a client-derived browser link, never persisted.
 	WebURL         string   `json:"web_url,omitempty"`
 	SessionID      string   `json:"session_id"`
+	S3ManifestID   string   `json:"s3_manifest_id,omitempty" doc:"Exact versioned S3 manifest that supplied this result. Pass to session materialize --expected-manifest."`
 	Project        string   `json:"project"`
 	Agent          string   `json:"agent"`
 	Machine        string   `json:"machine"`
@@ -240,6 +241,7 @@ type ConceptEvidence struct {
 	// concept is a separate query, so it can differ from the match's revision
 	// when the session changed between them.
 	TranscriptRevision string `json:"transcript_revision,omitempty"`
+	S3ManifestID       string `json:"s3_manifest_id,omitempty" doc:"Exact versioned S3 manifest that supplied this evidence."`
 }
 
 // ContentSearchPage is a page of matches with an optional next cursor.
@@ -811,7 +813,9 @@ func (db *DB) scanContentMatches(
 	ctx context.Context, query string, args []any, limit, cursor int,
 	makeSnippet func(body, termHits string) string,
 ) (ContentSearchPage, error) {
-	out, err := scanContentRows(ctx, db.getReader(), query, args, makeSnippet)
+	out, err := db.contentSnapshot(ctx, func(tx *sql.Tx) ([]ContentMatch, error) {
+		return scanContentRows(ctx, tx, query, args, makeSnippet)
+	})
 	if err != nil {
 		return ContentSearchPage{}, err
 	}
@@ -908,7 +912,11 @@ func searchWithTermsIndex(ctx context.Context, db *DB, f ContentSearchFilter, te
 		if err != nil {
 			return ContentSearchPage{}, err
 		}
-		return search(snapshot.tx, indexed)
+		page, err := search(snapshot.tx, indexed)
+		if err != nil {
+			return ContentSearchPage{}, err
+		}
+		return page, pinS3Matches(ctx, snapshot.tx, page.Matches)
 	})
 }
 
@@ -2383,6 +2391,7 @@ func (db *DB) searchContentSemantic(
 			Machine:            info.machine,
 			DisplayName:        info.displayName,
 			TranscriptRevision: info.transcriptRevision,
+			S3ManifestID:       info.s3ManifestID,
 			Location:           "message",
 			Role:               info.role,
 			Ordinal:            h.Ordinal,
@@ -2935,6 +2944,7 @@ func (db *DB) enrichHybridMatches(
 			Machine:            info.machine,
 			DisplayName:        info.displayName,
 			TranscriptRevision: info.transcriptRevision,
+			S3ManifestID:       info.s3ManifestID,
 			Location:           "message",
 			Role:               info.role,
 			Ordinal:            d.ordinal,
@@ -3067,7 +3077,7 @@ type semanticHitInfo struct {
 	dialogueContent                          string
 	machine                                  string
 	displayName                              *string
-	transcriptRevision                       string
+	transcriptRevision, s3ManifestID         string
 	relationshipType, parentSessionID        string
 	isSidechain, isSystem                    bool
 }
@@ -3102,7 +3112,7 @@ func (db *DB) enrichSemanticHits(
 				strings.Join(values, ", ") + ") " +
 				"SELECT m.session_id, s.project, s.agent, s.machine, COALESCE(s.display_name, s.session_name), m.role, m.ordinal, " +
 				"COALESCE(m.timestamp, ''), m.content, COALESCE(m.dialogue_text, m.content), " +
-				"s.transcript_revision, " +
+				"s.transcript_revision, s.file_path, " +
 				"s.relationship_type, " +
 				"COALESCE(s.parent_session_id, ''), m.is_sidechain, m.is_system " +
 				"FROM hits h " +
@@ -3117,14 +3127,16 @@ func (db *DB) enrichSemanticHits(
 			for rows.Next() {
 				var key semanticHitKey
 				var info semanticHitInfo
+				var path sql.NullString
 				if err := rows.Scan(&key.sessionID, &info.project, &info.agent, &info.machine, &info.displayName,
 					&info.role, &key.ordinal, &info.timestamp, &info.content, &info.dialogueContent,
-					&info.transcriptRevision,
+					&info.transcriptRevision, &path,
 					&info.relationshipType, &info.parentSessionID,
 					&info.isSidechain, &info.isSystem); err != nil {
 					rows.Close()
 					return fmt.Errorf("scan semantic hit: %w", err)
 				}
+				_, info.s3ManifestID, _ = ParseS3SessionPath(info.machine, path.String)
 				out[key] = info
 			}
 			if err := rows.Err(); err != nil {

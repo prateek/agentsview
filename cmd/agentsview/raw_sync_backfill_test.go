@@ -22,6 +22,7 @@ import (
 	"go.kenn.io/agentsview/internal/parser"
 	"go.kenn.io/agentsview/internal/rawcapture"
 	"go.kenn.io/agentsview/internal/rawcheckpoint"
+	"go.kenn.io/agentsview/internal/rawselection"
 	"go.kenn.io/agentsview/internal/rawsync"
 	"go.kenn.io/agentsview/internal/rawtest"
 	"go.kenn.io/agentsview/internal/rawwatch"
@@ -123,7 +124,7 @@ func TestSelectRawSyncBackfillProvidersBindsConfiguredRoots(t *testing.T) {
 		},
 	}
 
-	selected, err := selectRawSyncBackfillProviders(cfg, []string{"codex", "claude"})
+	selected, err := rawselection.Backfill(t.Context(), cfg, []string{"codex", "claude"})
 
 	require.NoError(t, err)
 	require.Len(t, selected, 2)
@@ -147,7 +148,7 @@ func TestSelectRawSyncBackfillProvidersRefusesInvalidSelections(t *testing.T) {
 		parser.AgentClaudeAI: {t.TempDir()},
 	}}
 	for _, name := range []string{"unknown-provider", "claude", "claude-ai"} {
-		_, err := selectRawSyncBackfillProviders(cfg, []string{name})
+		_, err := rawselection.Backfill(t.Context(), cfg, []string{name})
 		require.Error(t, err, "provider: %s", name)
 		assert.NotContains(t, err.Error(), "s3://")
 	}
@@ -162,7 +163,7 @@ func TestSelectRawSyncBackfillProvidersIgnoresUnselectedProviderFailures(t *test
 		parser.AgentCodex:    {"s3://bucket/codex"},
 	}}
 
-	selected, err := selectRawSyncBackfillProviders(cfg, []string{"claude"})
+	selected, err := rawselection.Backfill(t.Context(), cfg, []string{"claude"})
 
 	require.NoError(t, err)
 	require.Len(t, selected, 1)
@@ -176,20 +177,20 @@ func TestWriteRawSyncBackfillProgressFormatsFinalResult(t *testing.T) {
 		Acknowledged: 2, Watermark: 2, Failures: map[string]int64{}, Complete: true,
 	}
 	var jsonOut, humanOut testBuffer
-	require.NoError(t, writeRawSyncBackfillProgress(&jsonOut, "json", progress))
+	require.NoError(t, writeRawSyncBackfillProgress(&jsonOut, "json", progress, nil))
 	assert.JSONEq(t, `{"run_id":"run-a","discovery":"sealed","captured":2,"acknowledged":2,"pending":0,"watermark":2,"failures":{},"complete":true}`, jsonOut.String())
-	require.NoError(t, writeRawSyncBackfillProgress(&humanOut, "human", progress))
+	require.NoError(t, writeRawSyncBackfillProgress(&humanOut, "human", progress, nil))
 	assert.Equal(t, "Backfill run-a complete: 2 captured, 2 acknowledged, 0 pending.\n", humanOut.String())
 
 	progress.Complete = false
 	humanOut.Reset()
-	require.NoError(t, writeRawSyncBackfillProgress(&humanOut, "human", progress))
+	require.NoError(t, writeRawSyncBackfillProgress(&humanOut, "human", progress, nil))
 	assert.Equal(t, "Backfill run-a incomplete: 2 captured, 2 acknowledged, 0 pending.\n", humanOut.String())
 
 	for _, failure := range []string{"rejected", "capture_lost"} {
 		progress.Failures = map[string]int64{failure: 1}
 		humanOut.Reset()
-		require.NoError(t, writeRawSyncBackfillProgress(&humanOut, "human", progress))
+		require.NoError(t, writeRawSyncBackfillProgress(&humanOut, "human", progress, nil))
 		assert.Contains(t, humanOut.String(), "start a new run ID", "failure: %s", failure)
 	}
 }
@@ -296,14 +297,14 @@ func TestRawSyncBackfillSpecReusesCompletedSelectionAfterRootRemoval(t *testing.
 
 	got, err := rawSyncBackfillSpec(t.Context(), store, rawSyncBackfillConfig{
 		RunID: original.RunID, DeviceID: original.DeviceID, Server: original.Destination,
-	}, []rawSyncBackfillProvider{{Provider: provider, ConfigEntries: []string{root}, ConfiguredRoots: []string{root}}})
+	}, []rawselection.BackfillProvider{{Provider: provider, ConfigEntries: []string{root}, ConfiguredRoots: []string{root}}})
 
 	require.NoError(t, err)
 	assert.Equal(t, original, got)
 
 	changed, err := rawSyncBackfillSpec(t.Context(), store, rawSyncBackfillConfig{
 		RunID: original.RunID, DeviceID: original.DeviceID, Server: original.Destination,
-	}, []rawSyncBackfillProvider{{Provider: provider, ConfigEntries: []string{root + "-moved"}, ConfiguredRoots: []string{root + "-moved"}}})
+	}, []rawselection.BackfillProvider{{Provider: provider, ConfigEntries: []string{root + "-moved"}, ConfiguredRoots: []string{root + "-moved"}}})
 	require.NoError(t, err)
 	_, err = store.BeginBackfill(t.Context(), changed)
 	require.ErrorIs(t, err, rawcheckpoint.ErrBackfillConflict)
@@ -585,7 +586,7 @@ func TestRawSyncBackfillResumeKeepsCrushRegistryProjectPath(t *testing.T) {
 				RunID: "run-crush", DeviceID: "device-a", Server: "https://sync.example.test",
 				Providers: []string{"crush"}, Format: "json", BatchSize: 8,
 			}
-			selected, err := selectRawSyncBackfillProviders(cfg, backfill.Providers)
+			selected, err := rawselection.Backfill(t.Context(), cfg, backfill.Providers)
 			require.NoError(t, err)
 			spec, err := rawSyncBackfillSpec(t.Context(), store, backfill, selected)
 			require.NoError(t, err)
@@ -614,7 +615,7 @@ func TestRawSyncBackfillResumeKeepsCrushRegistryProjectPath(t *testing.T) {
 				require.NoError(t, os.WriteFile(filepath.Join(registry, parser.CrushProjectsFileName), []byte("{"), 0o600))
 			}
 
-			selected, err = selectRawSyncBackfillProviders(cfg, backfill.Providers)
+			selected, err = rawselection.Backfill(t.Context(), cfg, backfill.Providers)
 			require.NoError(t, err)
 			spec, err = rawSyncBackfillSpec(t.Context(), store, backfill, selected)
 			require.NoError(t, err)
@@ -646,7 +647,7 @@ func TestRawSyncBackfillCompletesGooseRootsTheProviderNormalizes(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, conn.Close())
 			cfg := config.Config{AgentDirs: map[parser.AgentType][]string{parser.AgentGoose: {entry(home)}}}
-			selected, err := selectRawSyncBackfillProviders(cfg, []string{"goose"})
+			selected, err := rawselection.Backfill(t.Context(), cfg, []string{"goose"})
 			require.NoError(t, err)
 			store, err := rawcheckpoint.Open(t.Context(), filepath.Join(t.TempDir(), "checkpoint.db"))
 			require.NoError(t, err)
@@ -701,7 +702,7 @@ func TestRawSyncBackfillSealedRunUploadsAfterSourceRootUnmounted(t *testing.T) {
 		Providers: []string{"claude"}, Format: "json", BatchSize: 8,
 	}
 	attempt := func(transport *flakyRawSyncBackfillTransport) (rawcheckpoint.BackfillProgress, error) {
-		selected, err := selectRawSyncBackfillProviders(cfg, backfill.Providers)
+		selected, err := rawselection.Backfill(t.Context(), cfg, backfill.Providers)
 		require.NoError(t, err)
 		spec, err := rawSyncBackfillSpec(t.Context(), store, backfill, selected)
 		require.NoError(t, err)
@@ -744,7 +745,7 @@ func TestRawSyncBackfillResumeDiscoversSavedRootsWhenResolutionChanges(t *testin
 	require.NoError(t, store.SetDevice(t.Context(), "device-a"))
 	cfg := config.Config{AgentDirs: map[parser.AgentType][]string{parser.AgentClaude: {link}}}
 	backfill := rawSyncBackfillConfig{RunID: "run-retarget", DeviceID: "device-a", Server: "https://sync.example.test"}
-	selected, err := selectRawSyncBackfillProviders(cfg, []string{"claude"})
+	selected, err := rawselection.Backfill(t.Context(), cfg, []string{"claude"})
 	require.NoError(t, err)
 	spec, err := rawSyncBackfillSpec(t.Context(), store, backfill, selected)
 	require.NoError(t, err)
@@ -756,7 +757,7 @@ func TestRawSyncBackfillResumeDiscoversSavedRootsWhenResolutionChanges(t *testin
 	require.NoError(t, os.Remove(link))
 	requireSymlinkOrSkip(t, second, link)
 
-	selected, err = selectRawSyncBackfillProviders(cfg, []string{"claude"})
+	selected, err = rawselection.Backfill(t.Context(), cfg, []string{"claude"})
 	require.NoError(t, err)
 	resumed, err := rawSyncBackfillSpec(t.Context(), store, backfill, selected)
 
@@ -785,7 +786,7 @@ func TestRawSyncBackfillOwnsOverlappingRootsLikeWatch(t *testing.T) {
 		RunID: "run-overlap", DeviceID: "device-a", Server: "https://sync.example.test",
 		Providers: []string{"claude"}, Format: "json", BatchSize: 64,
 	}
-	selected, err := selectRawSyncBackfillProviders(cfg, backfill.Providers)
+	selected, err := rawselection.Backfill(t.Context(), cfg, backfill.Providers)
 	require.NoError(t, err)
 	spec, err := rawSyncBackfillSpec(t.Context(), store, backfill, selected)
 	require.NoError(t, err)
@@ -793,7 +794,7 @@ func TestRawSyncBackfillOwnsOverlappingRootsLikeWatch(t *testing.T) {
 	require.NoError(t, runRawSyncBackfillAttempt(t.Context(), &output, backfill, store, spec,
 		[]parser.Provider{selected[0].Provider}, &acceptingRawSyncBackfillTransport{}), output.String())
 
-	providers, _, err := rawSyncProvidersAndRoots(t.Context(), cfg)
+	providers, _, err := rawselection.Watch(t.Context(), cfg)
 	require.NoError(t, err)
 	var watched parser.Provider
 	for _, provider := range providers {
@@ -833,7 +834,7 @@ func TestRawSyncBackfillS3OversizedSourceCanShrinkAndResume(t *testing.T) {
 		RunID: "run-shrink", DeviceID: "device-a", Server: "https://storage.example.test",
 		Providers: []string{"claude"}, Format: "json", BatchSize: 64, s3Transport: transport,
 	}
-	selected, err := selectRawSyncBackfillProviders(cfg, backfill.Providers)
+	selected, err := rawselection.Backfill(t.Context(), cfg, backfill.Providers)
 	require.NoError(t, err)
 	spec, err := rawSyncBackfillSpec(ctx, store, backfill, selected)
 	require.NoError(t, err)
@@ -852,4 +853,21 @@ func TestRawSyncBackfillS3OversizedSourceCanShrinkAndResume(t *testing.T) {
 	require.NoError(t, attempt())
 	require.Equal(t, 1, transport.commits)
 	require.True(t, decodeRawSyncBackfillProgress(t, output.String()).Complete)
+}
+
+func TestWriteRawS3BackfillReceipts(t *testing.T) {
+	t.Parallel()
+	progress := rawcheckpoint.BackfillProgress{RunID: "run-a", Discovery: "sealed", Captured: 2, Acknowledged: 2, Watermark: 2, Failures: map[string]int64{}, Complete: true}
+	receipts := &rawS3Receipts{Fresh: 1, Reused: 1, Committed: []rawS3Commit{{ManifestID: "current", Generation: 1, Kind: rawsync.ManifestSnapshot}}}
+	var out testBuffer
+	require.NoError(t, writeRawSyncBackfillProgress(&out, "json", progress, receipts))
+	assert.JSONEq(t, `{"run_id":"run-a","discovery":"sealed","captured":2,"acknowledged":2,"pending":0,"watermark":2,"failures":{},"complete":true,"fresh_acknowledgements":1,"reused_acknowledgements":1,"committed":[{"manifest_id":"current","generation":1,"kind":"snapshot"}]}`, out.String())
+	for class, hint := range map[string]string{"parent_receipt_conflict": "reconcile", "catalog_full": "rotate", "authorization": "permissions"} {
+		progress.Complete = false
+		progress.Failures = map[string]int64{class: 1}
+		out.Reset()
+		require.NoError(t, writeRawSyncBackfillProgress(&out, "human", progress, receipts))
+		assert.Contains(t, out.String(), "1 fresh, 1 reused")
+		assert.Contains(t, out.String(), hint)
+	}
 }

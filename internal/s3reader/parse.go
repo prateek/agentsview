@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 
+	"go.kenn.io/agentsview/internal/archivesource"
 	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/db"
 	"go.kenn.io/agentsview/internal/ingest"
@@ -27,7 +28,7 @@ func prepareWrites(
 		return nil, errors.New("invalid archive source identity")
 	}
 	agent := manifest.Manifest.Provider
-	if agent != parser.AgentClaude && agent != parser.AgentCodex {
+	if !archivesource.SupportsProvider(agent) {
 		return nil, errors.New("archive reader supports Claude and Codex sources only")
 	}
 	dispatch, err := rawderive.NewProviderParser(parser.ProviderFactories(), machine)
@@ -83,16 +84,13 @@ func prepareWrites(
 		if prepared.PlanUsage != nil && prepared.PlanUsage.CountedUnder != "" {
 			prepared.PlanUsage.CountedUnder = machine + "~" + prepared.PlanUsage.CountedUnder
 		}
-		// An accepted revision replaces the complete message set even after
-		// a valid rollback or compaction. Never append to the previous parse.
 		writes = append(writes, db.SessionBatchWrite{
 			Session: prepared.Session, Messages: prepared.Messages,
 			UsageEvents: prepared.UsageEvents, PlanUsage: prepared.PlanUsage,
 			SessionTotal: prepared.SessionTotal, ReplaceSessionTotal: true,
 			Signals: prepared.Signals, Findings: prepared.Findings,
-			DataVersion: db.CurrentDataVersion(), ReplaceMessages: true,
+			DataVersion:      db.CurrentDataVersion(),
 			ToolResultImages: &options.ToolResultImages, ResultsFiltered: true,
-			KeepTrashedCopyOnlyOnPinLoss: true,
 		})
 	}
 	return writes, nil

@@ -12,8 +12,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"filippo.io/age"
+	"go.kenn.io/kit/atomicfile"
 	"go.kenn.io/kit/safefileio"
 )
 
@@ -40,9 +42,12 @@ type keyFile struct {
 // reader. Each has its own age identity. Only the writer gets a signing seed.
 // The writer also decrypts because a commit verifies every referenced object.
 func GenerateKeys(ctx context.Context, dir string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
+	return publishDirectory(ctx, dir, func(stage string) error {
+		return writeKeys(ctx, stage, safefileio.CreatePrivateFile)
+	})
+}
+
+func writeKeys(ctx context.Context, dir string, create func(string) (*os.File, error)) error {
 	public, signer, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return err
@@ -59,10 +64,8 @@ func GenerateKeys(ctx context.Context, dir string) error {
 		identities[i] = identity.String()
 		cfg.Recipients = append(cfg.Recipients, identity.Recipient().String())
 	}
-	if err := os.Mkdir(dir, 0o700); err != nil {
-		return err
-	}
-	for i, name := range files {
+	// Keep the sender credential last even inside private staging.
+	for i, name := range slices.Backward(files[:]) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -75,7 +78,7 @@ func GenerateKeys(ctx context.Context, dir string) error {
 		if err != nil {
 			return err
 		}
-		f, err := safefileio.CreatePrivateFile(filepath.Join(dir, name))
+		f, err := create(filepath.Join(dir, name))
 		if err != nil {
 			return err
 		}
@@ -84,7 +87,7 @@ func GenerateKeys(ctx context.Context, dir string) error {
 			return err
 		}
 	}
-	return nil
+	return atomicfile.SyncDir(dir)
 }
 
 var errInvalidKey = errors.New("invalid raw S3 key file")

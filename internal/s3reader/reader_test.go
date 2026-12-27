@@ -114,6 +114,18 @@ func TestFollowVerifiedRevisions(t *testing.T) {
 	report, err = reader.refresh(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, 1, report.Indexed, "policy changes invalidate completed parses")
+	// A complete shorter revision must replace the previous message set.
+	compact := original.Manifest
+	compact.ExpectedParentReceipt = second.ID
+	third, err := rawsync.ValidateAndCanonicalize(original.Identity, compact, rawsync.DefaultManifestLimits())
+	require.NoError(t, err)
+	store.revisions[1].Latest = false
+	store.revisions = append(store.revisions, raws3.Revision{ID: third.ManifestID, Manifest: third.Manifest, Generation: 3, Latest: true})
+	store.capturedObjects = objects
+	report, err = reader.refresh(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 1, report.Indexed)
+	check(third.ManifestID, 3)
 	entries, err := os.ReadDir(filepath.Join(dir, "s3-reader-scratch"))
 	require.NoError(t, err)
 	assert.Empty(t, entries)
@@ -139,7 +151,12 @@ func TestS3RefreshCancelsStalledReader(t *testing.T) {
 	t.Cleanup(endpoint.Close)
 	t.Cleanup(func() { close(release) })
 	cfg := config.S3Reader{Name: "laptop", Bucket: "archive-demo", Endpoint: endpoint.URL, CredentialsPrefix: "TEST_", AllowPlaintext: true, AllowInsecureHTTP: true}
-	_, err := refreshWithin(t.Context(), config.Config{}, cfg, nil, nil, time.Second)
+	dir := t.TempDir()
+	database, err := db.OpenIsolatedContext(t.Context(), filepath.Join(dir, "sessions.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, database.Close()) })
+	report, err := refreshWithin(t.Context(), config.Config{DataDir: dir}, cfg, database, nil, time.Second)
+	assert.Equal(t, "timeout", report.FailureClass)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Len(t, started, 1)
 }

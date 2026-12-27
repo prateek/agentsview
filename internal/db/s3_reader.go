@@ -5,9 +5,10 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 )
+
+const s3SessionScheme = "s3-archive://"
 
 // S3Head identifies one source generation.
 type S3Head struct {
@@ -37,18 +38,32 @@ func (d *DB) HasS3Readers(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if exists, err := txHasTable(ctx, tx, "s3_readers"); err != nil || !exists {
+	exists, err := txHasTable(ctx, tx, "s3_readers")
+	if err != nil {
 		return false, err
 	}
 	var has bool
-	err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM s3_readers)`).Scan(&has)
+	if exists {
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM s3_readers)`).Scan(&has); err != nil || has {
+			return has, err
+		}
+	}
+	// An older rebuild could keep imported rows but lose their bindings.
+	// Old profiles may also have ingested a resumed home as local files.
+	// Detect those paths even if the original directories are now gone.
+	err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sessions WHERE file_path GLOB ?
+		OR (file_path NOT LIKE 's3://%' AND (
+			lower(replace(file_path, '\', '/')) GLOB '*/s3-materialized/*'
+			OR lower(replace(file_path, '\', '/')) GLOB '*/s3-reader-scratch/*'
+		)))`, s3SessionScheme+"*").Scan(&has)
 	return has, err
 }
 
-// S3Progress lists the visible sessions belonging to a source's indexed revision.
+// S3Progress separates current sessions from retained rows at older revisions.
 type S3Progress struct {
 	S3State
-	Sessions []string `json:"sessions"`
+	Sessions   []string          `json:"sessions"`
+	Historical map[string]string `json:"historical,omitempty"`
 }
 
 // S3ReaderProgress reads revisions and their session IDs from one snapshot.
@@ -69,7 +84,7 @@ func (d *DB) S3ReaderProgress(ctx context.Context, machine string) (map[string]S
 	for source, state := range states {
 		progress[source] = S3Progress{S3State: state, Sessions: []string{}}
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT r.source,r.session_id
+	rows, err := tx.QueryContext(ctx, `SELECT r.source,r.session_id,s.file_path
         FROM s3_reader_sessions r JOIN sessions s ON s.id=r.session_id AND s.machine=r.machine
         WHERE r.machine=? AND s.deleted_at IS NULL AND s.source_missing_at IS NULL
         ORDER BY r.source,r.session_id`, machine)
@@ -78,12 +93,23 @@ func (d *DB) S3ReaderProgress(ctx context.Context, machine string) (map[string]S
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var source, id string
-		if err := rows.Scan(&source, &id); err != nil {
+		var source, id, path string
+		if err := rows.Scan(&source, &id, &path); err != nil {
 			return nil, err
 		}
 		entry := progress[source]
-		entry.Sessions = append(entry.Sessions, id)
+		storedSource, revision, ok := splitS3SessionPath(machine, path)
+		if !ok || storedSource != source || revision == "" || strings.Contains(revision, "/") {
+			return nil, fmt.Errorf("%w: invalid S3 reader session path", ErrArchiveSourceConflict)
+		}
+		if revision == entry.Indexed {
+			entry.Sessions = append(entry.Sessions, id)
+		} else {
+			if entry.Historical == nil {
+				entry.Historical = make(map[string]string)
+			}
+			entry.Historical[id] = revision
+		}
 		progress[source] = entry
 	}
 	return progress, rows.Err()
@@ -109,6 +135,17 @@ func s3ReaderStates(ctx context.Context, q messageRowsQuerier, machine string) (
 }
 
 func s3ReaderBindingTx(ctx context.Context, tx *sql.Tx, machine, binding string) error {
+	// A writable open can defer the version stamp until a full resync.
+	version, archiveOnly, err := readUserVersion(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if archiveOnly {
+		return ErrArchiveOnly
+	}
+	if version < s3ReaderDataVersion {
+		return errors.New("S3 reader requires an archive upgrade. Run source sync before refreshing")
+	}
 	if err := archiveReceiverTx(ctx, tx); err != nil {
 		return err
 	}
@@ -139,6 +176,12 @@ func (d *DB) ObserveS3Catalog(ctx context.Context, machine, binding string, head
 	}
 	var states map[string]S3State
 	err := d.Update(ctx, func(tx *sql.Tx) error {
+		// An empty bucket cannot prove the configured identity. Older readers
+		// could reserve a name before the first writer initialized a bucket.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM s3_readers WHERE (machine=? OR binding=?)
+			AND NOT EXISTS (SELECT 1 FROM s3_reader_sources WHERE machine=s3_readers.machine)`, machine, binding); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO s3_readers(machine,binding) VALUES(?,?) ON CONFLICT DO NOTHING`, machine, binding); err != nil {
 			return err
 		}
@@ -148,6 +191,10 @@ func (d *DB) ObserveS3Catalog(ctx context.Context, machine, binding string, head
 		var err error
 		states, err = s3ReaderStates(ctx, tx, machine)
 		if err != nil {
+			return err
+		}
+		if len(heads) == 0 && len(states) == 0 {
+			_, err := tx.ExecContext(ctx, `DELETE FROM s3_readers WHERE machine=?`, machine)
 			return err
 		}
 		for source, state := range states {
@@ -186,7 +233,7 @@ func (d *DB) ObserveS3Catalog(ctx context.Context, machine, binding string, head
 
 // S3SessionPath identifies the installed source revision without storing a credential or a local path.
 func S3SessionPath(machine, source, id string) string {
-	return "s3-archive://" + machine + "/" + source + "/" + id
+	return s3SessionScheme + machine + "/" + source + "/" + id
 }
 
 // CheckS3Session checks the current row, not the newest catalog revision.
@@ -206,7 +253,7 @@ func (d *DB) CheckS3Session(ctx context.Context, machine, binding, source, sessi
 	return nil
 }
 
-// PublishS3Source commits all parsed sessions and the source's index position
+// PublishS3Source commits visible members of a complete parse and its position
 // together. A concurrent observation or reparse invalidates this work.
 func (d *DB) PublishS3Source(ctx context.Context, machine, binding, source string, expected S3State, target string, writes []SessionBatchWrite) error {
 	if len(writes) == 0 {
@@ -215,55 +262,72 @@ func (d *DB) PublishS3Source(ctx context.Context, machine, binding, source strin
 	if err := rawArchiveFields(machine, binding, source, expected.Observed.ID, target); err != nil {
 		return err
 	}
-	writes = slices.Clone(writes)
 	seen := make(map[string]bool, len(writes))
 	path := S3SessionPath(machine, source, expected.Observed.ID)
-	for i, w := range writes {
+	for _, w := range writes {
 		s := w.Session
 		suffix, ok := strings.CutPrefix(s.ID, machine+"~")
 		if !ok || suffix == "" || strings.Contains(suffix, "~") || s.Machine != machine || seen[s.ID] ||
 			s.FilePath == nil || *s.FilePath != path || w.ArchiveProvenance != nil {
 			return fmt.Errorf("%w: invalid or duplicate S3 session identity", ErrArchiveSourceConflict)
 		}
+		if s.IsTruncated || s.ParserMalformedLines != 0 || len(w.Messages) == 0 || s.Agent != writes[0].Session.Agent {
+			return errors.New("incomplete S3 source")
+		}
 		seen[s.ID] = true
-		writes[i].s3Source = source
-		writes[i].ReplaceMessages = true
-		writes[i].KeepTrashedCopyOnlyOnPinLoss = true
 	}
-	_, err := d.writeSessionBatchAtomic(ctx, writes, func(ctx context.Context, tx *sql.Tx) error {
+	_, err := d.writeSessionBatchAtomic(ctx, writes, func(ctx context.Context, tx *sql.Tx) ([]SessionBatchWrite, error) {
 		if err := s3ReaderBindingTx(ctx, tx, machine, binding); err != nil {
-			return err
+			return nil, err
 		}
 		result, err := tx.ExecContext(ctx, `UPDATE s3_reader_sources SET indexed_id=observed_id,target=?
             WHERE machine=? AND source=? AND observed_id=? AND generation=? AND indexed_id=? AND target=?`,
 			target, machine, source, expected.Observed.ID, expected.Observed.Generation, expected.Indexed, expected.Target)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		n, err := result.RowsAffected()
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if n != 1 {
-			return fmt.Errorf("%w: S3 source changed during indexing", ErrArchiveSourceConflict)
+			return nil, fmt.Errorf("%w: S3 source changed during indexing", ErrArchiveSourceConflict)
 		}
-		if err := checkS3MembershipTx(ctx, tx, machine, source, seen); err != nil {
-			return err
+		if err := checkS3MembershipTx(ctx, tx, machine, source, path, seen, writes[0].Session); err != nil {
+			return nil, err
 		}
+		visible := make([]SessionBatchWrite, 0, len(writes))
 		for _, w := range writes {
+			w.s3Source = source
 			if err := reserveS3SessionTx(ctx, tx, w); err != nil {
-				return err
+				return nil, err
 			}
+			var hidden bool
+			if err := tx.QueryRowContext(ctx, sessionHiddenQuery, w.Session.ID).Scan(&hidden); err != nil {
+				return nil, err
+			}
+			if hidden {
+				// Skipped members must still pass the ownership checks applied
+				// to visible members by the batch upsert.
+				if err := d.checkArchiveSessionProvenanceTx(ctx, tx, w); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			w.ReplaceMessages = true
+			w.KeepTrashedCopyOnlyOnPinLoss = true
+			visible = append(visible, w)
 		}
-		return nil
+		return visible, nil
 	})
 	return err
 }
 
-// Never mix searchable rows from different revisions of a single source.
-// An ID remains restorable from Trash until permanent deletion removes its row.
-func checkS3MembershipTx(ctx context.Context, tx *sql.Tx, machine, source string, seen map[string]bool) error {
-	rows, err := tx.QueryContext(ctx, `SELECT r.session_id
+// Claude derives branch IDs from the main session ID and a message UUID.
+// A complete rewrite can remove these branches. Retain them at their last
+// revision, but never infer retirement from another parse of the same bytes.
+func checkS3MembershipTx(ctx context.Context, tx *sql.Tx, machine, source, path string, seen map[string]bool, main Session) error {
+	rows, err := tx.QueryContext(ctx, `SELECT r.session_id,s.file_path,s.agent,s.relationship_type
         FROM s3_reader_sessions r JOIN sessions s ON s.id=r.session_id
         WHERE r.machine=? AND r.source=?`, machine, source)
 	if err != nil {
@@ -271,11 +335,15 @@ func checkS3MembershipTx(ctx context.Context, tx *sql.Tx, machine, source string
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var id, previous, agent, relationship string
+		if err := rows.Scan(&id, &previous, &agent, &relationship); err != nil {
 			return err
 		}
-		if !seen[id] {
+		if seen[id] {
+			continue
+		}
+		if previous == path || agent != "claude" || relationship != "fork" || main.Agent != "claude" ||
+			main.RelationshipType == "fork" || !strings.HasPrefix(id, main.ID+"-") {
 			return fmt.Errorf("%w: S3 revision omits a previously indexed session", ErrArchiveSourceConflict)
 		}
 	}

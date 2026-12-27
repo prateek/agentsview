@@ -16,6 +16,12 @@ func completionTarget(source Source, cfg config.Config) (string, error) {
 	return CompletionTarget(source.Root.Provider, source.ManifestID, cfg)
 }
 
+// SupportsProvider identifies sources the archive indexer can parse.
+// A raw archive can also contain supported backups without an indexer.
+func SupportsProvider(provider parser.AgentType) bool {
+	return provider == parser.AgentClaude || provider == parser.AgentCodex
+}
+
 // CompletionTarget invalidates a previously indexed revision when the parser
 // or receiving content policy changes, for both fixed and following sources.
 func CompletionTarget(provider, manifestID string, cfg config.Config) (string, error) {
@@ -27,7 +33,7 @@ func CompletionTarget(provider, manifestID string, cfg config.Config) (string, e
 	if err != nil {
 		return "", err
 	}
-	if provider != "claude" && provider != "codex" {
+	if !SupportsProvider(parser.AgentType(provider)) {
 		return "", errors.New("unsupported archive source provider")
 	}
 	type agentVersion struct {

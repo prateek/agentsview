@@ -213,3 +213,42 @@ func redundantNativeProbe(staged string) bool {
 	var st unix.Stat_t
 	return unix.Lstat(staged, &st) == nil && st.Uid == uint32(os.Geteuid()) && st.Nlink == 2
 }
+
+// atime changes on reads and cannot distinguish a content change. APFS
+// supplies the inode birth time and a nanosecond status-change timestamp.
+type lineageStamp [2]struct {
+	dev                     int32
+	ino                     uint64
+	size                    int64
+	birth, change, modified unix.Timespec
+}
+
+func stampLineage(ctx context.Context, path string, sibling bool) (lineageStamp, bool) {
+	var stamp lineageStamp
+	entry, err := openNativeEntry(ctx, path)
+	if err != nil {
+		return stamp, false
+	}
+	defer unix.Close(entry.dir)
+	for i := range stamp {
+		name := entry.name
+		if i == 1 {
+			if !sibling {
+				break
+			}
+			name += ".zst"
+		}
+		var stat unix.Stat_t
+		err := unix.Fstatat(entry.dir, name, &stat, unix.AT_SYMLINK_NOFOLLOW)
+		if i == 1 && errors.Is(err, unix.ENOENT) {
+			break
+		}
+		if err != nil || stat.Mode&unix.S_IFMT != unix.S_IFREG || stat.Nlink != 1 || stat.Ino == 0 {
+			return stamp, false
+		}
+		s := &stamp[i]
+		s.dev, s.ino, s.size = stat.Dev, stat.Ino, stat.Size
+		s.birth, s.change, s.modified = stat.Btim, stat.Ctim, stat.Mtim
+	}
+	return stamp, true
+}

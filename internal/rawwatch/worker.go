@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -292,6 +293,7 @@ func (w *Worker) drainLocked(ctx context.Context) error {
 		_, found, err := w.uploader.UploadNext(ctx)
 		if err != nil {
 			if errors.Is(err, rawupload.ErrPermanentFailure) {
+				log.Printf("raw-sync upload blocked: %s", ClassifyError(err))
 				continue
 			}
 			return rawUploadStepError{err: fmt.Errorf("rawwatch: upload generation: %w", err)}

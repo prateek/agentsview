@@ -138,17 +138,17 @@ func TestS3RevisionIsolation(t *testing.T) {
 	dir := filepath.Join(root, "private", "receiver")
 	for _, overlap := range []string{root, dir, filepath.Join(dir, "projects"), filepath.Join(root, "PRIVATE")} {
 		cfg := config.Config{AgentDirs: map[parser.AgentType][]string{parser.AgentClaude: {overlap}}}
-		require.ErrorContains(t, s3reader.CheckIsolation(cfg, dir), "overlaps")
+		require.ErrorContains(t, s3reader.CheckIsolation(t.Context(), cfg, dir), "overlaps")
 	}
 	cfg := config.Config{AgentDirs: map[parser.AgentType][]string{parser.AgentCodex: {filepath.Join(root, "private2"), "s3://bucket/laptop/raw/codex"}}}
-	require.NoError(t, s3reader.CheckIsolation(cfg, dir))
+	require.NoError(t, s3reader.CheckIsolation(t.Context(), cfg, dir))
 	link := filepath.Join(root, "alias")
 	if err := os.Symlink(dir, link); err != nil {
 		t.Skipf("symlinks unavailable: %s", err)
 	}
 	cfg.AgentDirs[parser.AgentClaude] = []string{filepath.Join(link, "projects")}
-	require.ErrorContains(t, s3reader.CheckIsolation(cfg, dir), "overlaps")
-	require.ErrorContains(t, checkArchiveDir(filepath.Join(link, "projects")), "linked directory")
+	require.ErrorContains(t, s3reader.CheckIsolation(t.Context(), cfg, dir), "overlaps")
+	require.ErrorContains(t, checkArchiveDir(t.Context(), filepath.Join(link, "projects")), "linked directory")
 }
 
 func TestS3RevisionRequiresOwnership(t *testing.T) {

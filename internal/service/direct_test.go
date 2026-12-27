@@ -1105,6 +1105,13 @@ func TestDirectBackend_Sync_RemoteCodexID(t *testing.T) {
 		require.ErrorContains(t, err, "agentsview source sync --host remote")
 		assert.Nil(t, detail)
 	})
+	t.Run("S3 archive", func(t *testing.T) {
+		detail, err := setup(t, db.S3SessionPath("remote", "source", "manifest")).Sync(t.Context(), service.SyncInput{ID: id})
+		require.ErrorIs(t, err, sync.ErrRemoteSessionSync)
+		require.ErrorContains(t, err, "agentsview source raw s3-refresh")
+		assert.NotContains(t, err.Error(), "--host")
+		assert.Nil(t, detail)
+	})
 	t.Run("S3", func(t *testing.T) {
 		var content atomic.Value
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

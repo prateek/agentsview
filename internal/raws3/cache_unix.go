@@ -24,5 +24,6 @@ func cacheFileID(f *os.File) (cacheIdentity, error) {
 	if stat.Mode&unix.S_IFMT != unix.S_IFREG || stat.Mode&0o7777 != 0o400 || stat.Nlink != 1 {
 		return cacheIdentity{}, errors.New("expected a private read-only regular file")
 	}
-	return cacheIdentity{Device: uint64(stat.Dev), Inode: stat.Ino, Changed: stat.Ctim.Nano()}, nil
+	device := uint64(stat.Dev) //nolint:unconvert,nolintlint // Dev is int32 on Darwin and uint64 on Linux.
+	return cacheIdentity{Device: device, Inode: stat.Ino, Changed: stat.Ctim.Nano()}, nil
 }

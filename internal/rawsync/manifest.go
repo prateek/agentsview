@@ -20,10 +20,12 @@ import (
 )
 
 var (
-	ErrInvalid       = errors.New("invalid raw sync value")
-	ErrNotFound      = errors.New("raw sync object not found")
-	ErrConflict      = errors.New("raw sync conflict")
-	ErrMissingObject = errors.New("raw sync manifest references missing object")
+	ErrInvalid        = errors.New("invalid raw sync value")
+	ErrNotFound       = errors.New("raw sync object not found")
+	ErrConflict       = errors.New("raw sync conflict")
+	ErrParentConflict = fmt.Errorf("%w: archive parent has changed", ErrConflict)
+	ErrCatalogFull    = errors.New("S3 archive catalog exceeds limit")
+	ErrMissingObject  = errors.New("raw sync manifest references missing object")
 
 	// ErrCanonicalTooLarge is the ErrInvalid failure for a canonical manifest
 	// over ManifestLimits.MaxCanonicalBytes, and no other.
