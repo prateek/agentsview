@@ -35,7 +35,7 @@ permissions:
 jobs:
   changes:
     if: github.event_name == 'pull_request' || github.event_name == 'push'
-    runs-on: namespace-profile-linux-1cpu
+    runs-on: ${{ github.repository == 'kenn-io/agentsview' && 'namespace-profile-linux-1cpu' || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       actions: read
@@ -121,10 +121,10 @@ jobs:
       GOLANGCI_LINT_CACHE: ${{ github.workspace }}/.golangci-cache
     needs: changes
     if: &go-lane ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.all == 'true' || contains(fromJSON(needs.changes.outputs.groups), 'go')) }}
-    # Merge groups use Namespace so the queue does not wait for GitHub-hosted
-    # runners; see docs/agents/build.md#ci-runner-policy.
+    # Only the upstream merge queue has Namespace runners.
+    # See docs/agents/build.md#ci-runner-policy.
     # golangci-lint runs out of memory on the 8 GB 4-CPU profile.
-    runs-on: ${{ github.event_name == 'merge_group' && 'namespace-profile-linux-8cpu' || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository == 'kenn-io/agentsview' && github.event_name == 'merge_group' && 'namespace-profile-linux-8cpu' || 'ubuntu-latest' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7.0.1
@@ -179,7 +179,7 @@ jobs:
       DOWNLOAD_RETRY: kit-retry 3 5
     needs: changes
     if: &frontend-lane ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.all == 'true' || contains(fromJSON(needs.changes.outputs.groups), 'go') || contains(fromJSON(needs.changes.outputs.groups), 'frontend')) }}
-    runs-on: &linux-runner ${{ github.event_name == 'merge_group' && 'namespace-profile-linux-4cpu' || 'ubuntu-latest' }}
+    runs-on: &linux-runner ${{ github.repository == 'kenn-io/agentsview' && github.event_name == 'merge_group' && 'namespace-profile-linux-4cpu' || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7.0.1
