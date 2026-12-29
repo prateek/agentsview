@@ -20,6 +20,7 @@ import (
 // intent. Permanent receipts identify the exact revision without local paths.
 type (
 	Journal      string
+	removalCheck func(context.Context) error
 	nativeIntent struct {
 		ID     string   `json:"manifest_id"`
 		Path   string   `json:"path"`
@@ -28,8 +29,9 @@ type (
 )
 
 var (
-	errNativeStaged  = errors.New("native staging requires recovery")
-	errNativePending = errors.New("interrupted native eviction, use s3-evict-native --recover and inspect s3-native-eviction in the data directory")
+	errProtectionChanged = errors.New("protection changed during local staging")
+	errNativeStaged      = errors.New("native staging requires recovery")
+	errNativePending     = errors.New("interrupted native eviction, use s3-evict-native --recover and inspect s3-native-eviction in the data directory")
 )
 
 func (j Journal) path(name string) string { return filepath.Join(string(j), name) }
@@ -141,7 +143,7 @@ func (j Journal) finish(intent nativeIntent, action string) error {
 	return atomicfile.SyncDir(string(j))
 }
 
-func (j Journal) apply(ctx context.Context, c Candidate, digest [32]byte, before time.Time, row *raws3.CacheResult) error {
+func (j Journal) apply(ctx context.Context, c Candidate, digest [32]byte, before time.Time, row *raws3.CacheResult, recheck removalCheck) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -156,7 +158,7 @@ func (j Journal) apply(ctx context.Context, c Candidate, digest [32]byte, before
 	if err := atomicfile.WriteNew(j.path("intent.json"), data, atomicfile.WithPrivate()); err != nil {
 		return err
 	}
-	row.Action, err = detachNative(ctx, c.Path, j.path("original"), digest, before, true)
+	row.Action, err = detachNative(ctx, c.Path, j.path("original"), digest, before, recheck)
 	if errors.Is(err, errNativeStaged) {
 		// The unlink may already have happened or rollback may have
 		// collided with a newly created transcript. Preserve the intent.
@@ -166,6 +168,9 @@ func (j Journal) apply(ctx context.Context, c Candidate, digest [32]byte, before
 	}
 	if err != nil {
 		row.Reason = err.Error()
+		if errors.Is(err, errProtectionChanged) {
+			return errors.Join(err, j.finish(intent, row.Action))
+		}
 	}
 	return j.finish(intent, row.Action)
 }

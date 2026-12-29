@@ -55,14 +55,25 @@ func openRawS3(ctx context.Context, bucket string, insecure bool) (*raws3.Store,
 type rawS3Opener func(context.Context, s3.Config, string, string) (*raws3.Store, error)
 
 func openRawS3Using(ctx context.Context, bucket string, insecure bool, open rawS3Opener) (*raws3.Store, string, error) {
-	return rawS3WithAccess(ctx, bucket, insecure, os.Getenv("AWS_ACCESS_KEY_ID"), os.Getenv("AWS_SECRET_ACCESS_KEY"), os.Getenv("AWS_SESSION_TOKEN"), open)
+	return rawS3AccessFromEnv("AWS_").connect(ctx, bucket, insecure, open)
 }
 
-func openRawS3WithAccess(ctx context.Context, bucket string, insecure bool, id, secret, token string) (*raws3.Store, string, error) {
-	return rawS3WithAccess(ctx, bucket, insecure, id, secret, token, raws3.OpenWithKey)
+type rawS3Access struct {
+	endpoint, region  string
+	id, secret, token string
 }
 
-func rawS3WithAccess(ctx context.Context, bucket string, insecure bool, id, secret, token string, open rawS3Opener) (*raws3.Store, string, error) {
+func rawS3AccessFromEnv(prefix string) rawS3Access {
+	return rawS3Access{
+		endpoint: strings.TrimRight(os.Getenv("AWS_S3_ENDPOINT"), "/"),
+		region:   os.Getenv("AWS_REGION"),
+		id:       os.Getenv(prefix + "ACCESS_KEY_ID"),
+		secret:   os.Getenv(prefix + "SECRET_ACCESS_KEY"),
+		token:    os.Getenv(prefix + "SESSION_TOKEN"),
+	}
+}
+
+func (a rawS3Access) connect(ctx context.Context, bucket string, insecure bool, open rawS3Opener) (*raws3.Store, string, error) {
 	keyPath := os.Getenv(rawS3KeyFile)
 	if rawS3EncryptionRequested() && keyPath == "" {
 		return nil, "", errors.New("set AGENTSVIEW_S3_KEY_FILE to a private S3 archive key file")
@@ -71,19 +82,18 @@ func rawS3WithAccess(ctx context.Context, bucket string, insecure bool, id, secr
 	if hasCheckpoint && checkpoint == "" {
 		return nil, "", errors.New("AGENTSVIEW_S3_CHECKPOINT must name a local file")
 	}
-	endpoint := strings.TrimRight(os.Getenv("AWS_S3_ENDPOINT"), "/")
-	if id == "" || secret == "" || endpoint == "" {
+	if a.id == "" || a.secret == "" || a.endpoint == "" {
 		return nil, "", errors.New("set AWS_S3_ENDPOINT, AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY")
 	}
 	store, err := open(ctx, s3.Config{
-		Bucket: bucket, Endpoint: endpoint, Region: os.Getenv("AWS_REGION"),
-		Credentials:            credentials.NewStaticCredentialsProvider(id, secret, token),
+		Bucket: bucket, Endpoint: a.endpoint, Region: a.region,
+		Credentials:            credentials.NewStaticCredentialsProvider(a.id, a.secret, a.token),
 		AllowInsecureTransport: insecure,
 	}, keyPath, checkpoint)
 	if err != nil {
 		return nil, "", err
 	}
-	return store, endpoint + "/" + bucket + "/" + store.Identity().TenantID, nil
+	return store, a.endpoint + "/" + bucket + "/" + store.Identity().TenantID, nil
 }
 
 func newRawS3Read(restore bool) *cobra.Command {

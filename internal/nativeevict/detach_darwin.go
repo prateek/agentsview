@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -83,8 +84,9 @@ func (e nativeEntry) verify(ctx context.Context, digest [32]byte) (unix.Stat_t, 
 }
 
 // The caller holds the journal lock and reserves an exclusive private staging
-// directory. Never unlink a provider pathname or replace a newly created file.
-func detachNative(ctx context.Context, path, staged string, digest [32]byte, before time.Time, apply bool) (string, error) {
+// directory. A nil recheck means preview. Never unlink a provider pathname
+// or replace a newly created file.
+func detachNative(ctx context.Context, path, staged string, digest [32]byte, before time.Time, recheck removalCheck) (string, error) {
 	src, err := openNativeEntry(ctx, path)
 	if err != nil {
 		return "deferred", err
@@ -98,7 +100,7 @@ func detachNative(ctx context.Context, path, staged string, digest [32]byte, bef
 		original.Btim.Nano() >= before.UnixNano() {
 		return "deferred", errors.New("native transcript is too recent")
 	}
-	if !apply {
+	if recheck == nil {
 		return "eligible", nil
 	}
 	dst, err := openNativeEntry(ctx, staged)
@@ -106,13 +108,13 @@ func detachNative(ctx context.Context, path, staged string, digest [32]byte, bef
 		return "deferred", err
 	}
 	defer unix.Close(dst.dir)
-	if err := src.detach(ctx, dst, original, digest); err != nil {
+	if err := src.detach(ctx, dst, original, digest, recheck); err != nil {
 		return "deferred", err
 	}
 	return "removed", nil
 }
 
-func (src nativeEntry) detach(ctx context.Context, dst nativeEntry, original unix.Stat_t, digest [32]byte) error {
+func (src nativeEntry) detach(ctx context.Context, dst nativeEntry, original unix.Stat_t, digest [32]byte, recheck removalCheck) error {
 	var dir unix.Stat_t
 	if unix.Fstat(dst.dir, &dir) != nil || dir.Dev != original.Dev || dir.Uid != uint32(os.Geteuid()) || dir.Mode&0o777 != 0o700 {
 		return errNativeUnsafe
@@ -123,7 +125,7 @@ func (src nativeEntry) detach(ctx context.Context, dst nativeEntry, original uni
 	if unix.RenameatxNp(src.dir, src.name, dst.dir, dst.name, unix.RENAME_EXCL) != nil {
 		return errNativeChanged
 	}
-	if err := dst.discard(ctx, src.dir, original, digest); err != nil {
+	if err := dst.discard(ctx, src.dir, original, digest, recheck); err != nil {
 		// If a probe could not be removed, recovery needs the staged
 		// original to prove the two links refer to the same file.
 		if errors.Is(err, errNativeStaged) {
@@ -147,7 +149,7 @@ func (src nativeEntry) restore(dst nativeEntry) error {
 	return nil
 }
 
-func (dst nativeEntry) discard(ctx context.Context, sourceDir int, original unix.Stat_t, digest [32]byte) error {
+func (dst nativeEntry) discard(ctx context.Context, sourceDir int, original unix.Stat_t, digest [32]byte, recheck removalCheck) error {
 	var staged unix.Stat_t
 	if unix.Fsync(dst.dir) != nil || unix.Fsync(sourceDir) != nil ||
 		unix.Fstatat(dst.dir, dst.name, &staged, unix.AT_SYMLINK_NOFOLLOW) != nil ||
@@ -161,6 +163,16 @@ func (dst nativeEntry) discard(ctx context.Context, sourceDir int, original unix
 	// Re-read the detached file after proving all previous handles are gone.
 	now, err := dst.verify(ctx, digest)
 	if err != nil || !sameNative(now, original) {
+		return errNativeChanged
+	}
+	// The receipt can expire while the transcript is being hashed or synced.
+	// Check local proof again, then confirm that the staged inode stayed put.
+	if err := recheck(ctx); err != nil {
+		return fmt.Errorf("%w: %w", errProtectionChanged, err)
+	}
+	var final unix.Stat_t
+	if unix.Fstatat(dst.dir, dst.name, &final, unix.AT_SYMLINK_NOFOLLOW) != nil ||
+		!sameNative(now, final) || now.Ctim != final.Ctim || final.Nlink != 1 {
 		return errNativeChanged
 	}
 	if err := ctx.Err(); err != nil {

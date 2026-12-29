@@ -1,5 +1,5 @@
 ---
-last_edited: 2026-12-24
+last_edited: 2026-12-29
 title: CLI Reference
 description: All AgentsView commands, flags, and environment variables
 ---
@@ -883,11 +883,47 @@ stopping the agent, all other writers and the raw watcher. Keep the writer
 checkpoint, data directory and originals on the same local APFS volume.
 Other platforms can use the managed read-only cache above.
 
-Provide the separate read-only verifier credentials described above.
-Use the original archive endpoint and bucket. Set the reader or recovery
-key for an encrypted archive. For each selected transcript, the command
-checks the writer's acknowledged head against the archive, reconstructs that
-revision in temporary storage and compares its bytes with the local file.
+**Before removing an original, retain a second copy outside the writer's
+control.** AgentsView checks both archives during removal. It does not
+create the replica, enforce remote retention or copy changes between stores.
+
+1. Give a separate backup system read access to the primary archive. Have
+   it preserve the original bucket name, object keys and bytes at a second
+   S3 endpoint. Include the root mode marker, full commit history, data
+   objects and snapshot inventories. Keep old objects when the primary
+   loses a file. A recent revision can still depend on older bytes.
+1. Keep replica write and administration credentials off the writing Mac.
+   Use independent retention controls and test a restore with the primary
+   unavailable. Two URLs can point to the same storage. The command cannot
+   confirm account permissions or guarantee future retention.
+1. On the Mac, use the original `AWS_S3_ENDPOINT` and bucket with the
+   read-only verifier settings above. Set `AGENTSVIEW_S3_REPLICA_ENDPOINT`,
+   `AGENTSVIEW_S3_REPLICA_ACCESS_KEY_ID` and
+   `AGENTSVIEW_S3_REPLICA_SECRET_ACCESS_KEY` for a second read-only account.
+   Supply `AGENTSVIEW_S3_REPLICA_SESSION_TOKEN` for temporary credentials.
+   `AGENTSVIEW_S3_REPLICA_REGION` defaults to `AWS_REGION`. The replica must
+   use a different endpoint. Its key ID must differ from the primary
+   verifier ID and the writer ID in `AWS_ACCESS_KEY_ID`, when set.
+1. Native removal requires an encrypted archive. Set
+   `AGENTSVIEW_S3_KEY_FILE` to a reader or recovery key and
+   `AGENTSVIEW_S3_CHECKPOINT` to the current signed checkpoint. Both
+   readers use these files. Signatures bind the original bucket name and
+   object key. The checkpoint must pin the exact selected revision.
+1. Follow the [protection receipt guide](/docs/s3-protection/). Set
+   `AGENTSVIEW_S3_PROTECTION_PUBLIC_KEY` to the trusted policy file
+   containing the verifier's public key and minimum remaining retention.
+   Set `AGENTSVIEW_S3_PROTECTION_RECEIPT` to its signed receipt. Both files
+   must be private and owned by the current user (`chmod 600`). Leave the
+   policy unchanged throughout the run. Keep the signing key off the Mac.
+
+For each eligible transcript, the command checks the writer's acknowledged
+revision against both archives. It reconstructs that exact current revision
+from each endpoint in private temporary storage and verifies the bytes
+against the local file. A preview without a replica or proof of protection
+reports eligible files as `deferred`. Incomplete credentials stop the command.
+If the replica is unavailable or a revision is missing, `--apply` cannot
+remove that file.
+
 Peer-owned sources, incomplete identities, multi-file sessions, shared
 dependencies, branches and unsupported layouts stay on disk. Claude
 requires a matching session UUID and a single chain of native message IDs.
@@ -916,12 +952,14 @@ agentsview source raw s3-evict-native --s3-bucket example-history \
 Without `--manifest`, each apply attempts up to 32 eligible originals.
 A busy file or a failed verification also uses a slot. Repeat the command
 for deferred files or use `--manifest` to select one directly.
-A preview is provisional. Apply checks dependencies
-again, writes a local intent, moves one file to private staging, tests
-macOS busy-file protection and checks the identity and bytes again.
-A writer can create another file at the old name. Rollback refuses to
-overwrite it. Read each result for `removed`, `kept` or `deferred`. An `unresolved`
-result requires local recovery before another apply.
+A preview is provisional. Apply checks the protection receipt before
+recovery, after the dependency scan and again just before removing the
+staged file. It writes a local intent, moves one file to private staging,
+tests macOS busy-file protection and checks the identity and bytes again.
+If the receipt expires during staging, the command tries to put the
+original back. It never overwrites a new file at the old name. Read each
+result for `removed`, `kept` or `deferred`. An `unresolved` result requires
+local recovery before another apply.
 Only the selected local file is removed. The command leaves the search
 database and all remote revisions intact. Other local records and indexes
 may still contain session text.

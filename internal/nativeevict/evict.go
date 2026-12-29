@@ -22,12 +22,37 @@ import (
 const maxApplyAttempts = 32
 
 type currentReader interface {
+	CheckRemovalMode(context.Context) error
 	RestoreCurrent(context.Context, string, raws3.Revision) (raws3.Report, error)
 }
 
-// Run independently restores each eligible source. Apply requires exclusive
-// access to the writer checkpoint and an initialized journal.
-func Run(ctx context.Context, store currentReader, journal Journal,
+type verification struct {
+	primary, replica currentReader
+	protect          func(context.Context, raws3.Revision) error
+	unavailable      string
+}
+
+// Run verifies recovery from the primary archive and a separate replica.
+// Apply requires exclusive access to the writer checkpoint and an initialized journal.
+func Run(ctx context.Context, store, replica *raws3.Store, protection Protection, journal Journal,
+	policy raws3.Retention, manifest string, candidates []Candidate, scan func(context.Context, string) ([]Candidate, error),
+) ([]raws3.CacheResult, error) {
+	if store == nil {
+		return nil, errors.New("primary verification required for native removal")
+	}
+	v := verification{primary: store, replica: replica, protect: func(ctx context.Context, rev raws3.Revision) error {
+		return protection.Check(ctx, replica, rev)
+	}}
+	if err := store.CheckReplica(ctx, replica); err != nil {
+		if policy.Apply || ctx.Err() != nil {
+			return nil, err
+		}
+		v.unavailable = err.Error()
+	}
+	return v.run(ctx, journal, policy, manifest, candidates, scan)
+}
+
+func (v verification) run(ctx context.Context, journal Journal,
 	policy raws3.Retention, manifest string, candidates []Candidate, scan func(context.Context, string) ([]Candidate, error),
 ) ([]raws3.CacheResult, error) {
 	requested := slices.Clone(policy.Keep)
@@ -68,6 +93,11 @@ func Run(ctx context.Context, store currentReader, journal Journal,
 			results = append(results, row)
 			continue
 		}
+		if v.unavailable != "" {
+			row.Reason = v.unavailable
+			results = append(results, row)
+			continue
+		}
 		if policy.Apply {
 			if attempts == maxApplyAttempts {
 				row.Reason = "batch limit reached"
@@ -79,15 +109,15 @@ func Run(ctx context.Context, store currentReader, journal Journal,
 			}
 			attempts++
 		}
-		digest, err := nativeRecoveryDigest(ctx, store, c.Revision)
+		digest, err := v.recoverBoth(ctx, c.Revision)
 		if err != nil {
-			row.Reason = "independent recovery failed"
+			row.Reason = err.Error()
 			incomplete = errors.New("one or more native sources failed recovery")
 			results = append(results, row)
 			continue
 		}
 		if !policy.Apply {
-			row.Action, err = detachNative(ctx, c.Path, "", digest, before, false)
+			row.Action, err = detachNative(ctx, c.Path, "", digest, before, nil)
 			if err != nil {
 				row.Reason = err.Error()
 			}
@@ -100,16 +130,47 @@ func Run(ctx context.Context, store currentReader, journal Journal,
 		if err != nil {
 			return results, err
 		}
+		recheck := func(ctx context.Context) error {
+			return v.protect(ctx, c.Revision)
+		}
 		if !slices.ContainsFunc(current, func(now Candidate) bool {
 			return now.Reason == "" && now.Path == c.Path && now.Revision.ID == c.Revision.ID
 		}) {
 			row.Reason = "source or dependency changed during verification"
-		} else if err := journal.apply(ctx, c, digest, before, &row); err != nil {
+		} else if err := recheck(ctx); err != nil {
+			row.Reason = err.Error()
+			return append(results, row), err
+		} else if err := journal.apply(ctx, c, digest, before, &row, recheck); err != nil {
 			return append(results, row), err
 		}
 		results = append(results, row)
 	}
 	return results, errors.Join(ctx.Err(), incomplete, limited)
+}
+
+func (v verification) recoverBoth(ctx context.Context, rev raws3.Revision) ([sha256.Size]byte, error) {
+	var zero [sha256.Size]byte
+	if err := v.protect(ctx, rev); err != nil {
+		return zero, err
+	}
+	digest, err := nativeRecoveryDigest(ctx, v.primary, rev)
+	if err != nil {
+		return zero, errors.New("independent recovery failed")
+	}
+	second, err := nativeRecoveryDigest(ctx, v.replica, rev)
+	if err != nil {
+		return zero, errors.New("replica recovery failed")
+	}
+	if second != digest {
+		return zero, errors.New("replica recovery bytes differ")
+	}
+	if err := v.primary.CheckRemovalMode(ctx); err != nil {
+		return zero, errors.New("cannot verify primary archive marker")
+	}
+	if err := v.replica.CheckRemovalMode(ctx); err != nil {
+		return zero, errors.New("cannot verify replica archive marker")
+	}
+	return digest, nil
 }
 
 // Recover from the reader's catalog into fresh private storage. The digest

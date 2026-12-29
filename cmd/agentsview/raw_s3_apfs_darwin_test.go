@@ -1,8 +1,10 @@
 package main
 
 import (
+	"encoding/json/v2"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -73,4 +75,48 @@ func TestRawS3APFS(t *testing.T) {
 	require.NoError(t, os.Symlink(index, filepath.Join(claude, "alias")))
 	_, err = run(snapshot, "apfs", "")
 	require.ErrorIs(t, err, errAPFSSnapshot)
+}
+
+func TestNativeRecoveryWithoutStorage(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(testDataDir(t))
+	require.NoError(t, err)
+	original := filepath.Join(dir, "session.jsonl")
+	journal := filepath.Join(dir, "s3-native-eviction")
+	require.NoError(t, os.Mkdir(journal, 0o700))
+	intent, err := json.Marshal(map[string]string{"manifest_id": strings.Repeat("a", 64), "path": original})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(journal, "intent.json"), intent, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(journal, "original"), []byte("synthetic"), 0o600))
+	t.Setenv(rawS3KeyFile, "unavailable")
+	t.Setenv("AWS_S3_ENDPOINT", "")
+	t.Setenv("AGENTSVIEW_S3_REPLICA_ENDPOINT", "invalid")
+	out, err := executeCommand(newRawS3EvictNative(), "--recover")
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"reconciled":true}`, out)
+	assert.NoFileExists(t, rawSyncCheckpointPath(dir))
+	recovered, err := os.ReadFile(original)
+	require.NoError(t, err)
+	assert.Equal(t, "synthetic", string(recovered))
+}
+
+func TestNativeApplyRequiresProtection(t *testing.T) {
+	dbPath := rawSyncCheckpointPath(testDataDir(t))
+	require.NoError(t, os.Mkdir(filepath.Dir(dbPath), 0o700))
+	require.NoError(t, os.WriteFile(dbPath, nil, 0o600))
+	args := []string{"--apply", "--s3-bucket", "example-archive", "--provider", "claude"}
+	t.Setenv(rawS3KeyFile, "")
+	t.Setenv(rawS3Checkpoint, "")
+	t.Setenv("AGENTSVIEW_S3_PROTECTION_RECEIPT", "")
+	t.Setenv("AGENTSVIEW_S3_PROTECTION_PUBLIC_KEY", "")
+	_, err := executeCommand(newRawS3EvictNative(), args...)
+	require.ErrorContains(t, err, "encrypted archive")
+	t.Setenv(rawS3KeyFile, "reader.json")
+	_, err = executeCommand(newRawS3EvictNative(), args...)
+	require.ErrorContains(t, err, "AGENTSVIEW_S3_CHECKPOINT")
+	t.Setenv(rawS3Checkpoint, "history.checkpoint")
+	_, err = executeCommand(newRawS3EvictNative(), args...)
+	require.ErrorContains(t, err, "AGENTSVIEW_S3_PROTECTION_RECEIPT")
+	t.Setenv("AGENTSVIEW_S3_PROTECTION_RECEIPT", "receipt.json")
+	_, err = executeCommand(newRawS3EvictNative(), args...)
+	require.ErrorContains(t, err, "AGENTSVIEW_S3_PROTECTION_PUBLIC_KEY")
 }

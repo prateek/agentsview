@@ -172,7 +172,7 @@ func (s *Store) RestoreCurrent(ctx context.Context, dest string, rev Revision) (
 	if err != nil {
 		return Report{}, err
 	}
-	if len(history) == 0 || history[len(history)-1].ID != rev.ID {
+	if len(history) == 0 || history[len(history)-1].ID != rev.ID || history[len(history)-1].Generation != rev.Generation {
 		return Report{}, errors.New("archive head changed")
 	}
 	return s.restoreRevisions(ctx, dest, history[len(history)-1:])
