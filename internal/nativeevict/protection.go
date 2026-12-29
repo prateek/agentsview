@@ -65,7 +65,7 @@ func (p *Protection) Check(ctx context.Context, replica *raws3.Store, rev raws3.
 	if err != nil {
 		return errors.New("cannot confirm current signed checkpoint with independent retention authority")
 	}
-	return policy.verify(receipt, replica.Identity().DeviceID, replica.Endpoint(), hash, time.Now().Unix())
+	return policy.verify(receipt, replica.Identity().DeviceID, replica.Endpoint(), hash, time.Now())
 }
 
 // Pin the trust configuration for the whole invocation. A replacement
@@ -87,7 +87,7 @@ func (p *Protection) loadPolicy(ctx context.Context) (*retentionPolicy, error) {
 	return &policy, nil
 }
 
-func (p retentionPolicy) verify(receipt []byte, bucket, endpoint string, hash [sha256.Size]byte, now int64) error {
+func (p retentionPolicy) verify(receipt []byte, bucket, endpoint string, hash [sha256.Size]byte, now time.Time) error {
 	if len(receipt) <= ed25519.SignatureSize || len(p.PublicKey) != ed25519.PublicKeySize ||
 		!ed25519.Verify(p.PublicKey, append([]byte(receiptDomain), receipt[ed25519.SignatureSize:]...), receipt[:ed25519.SignatureSize]) {
 		return errors.New("invalid replica retention signature")
@@ -100,10 +100,15 @@ func (p retentionPolicy) verify(receipt []byte, bucket, endpoint string, hash [s
 	if digest, err := hex.DecodeString(proof.Inventory); err != nil || len(digest) != sha256.Size {
 		return errors.New("missing or malformed protected inventory digest")
 	}
-	if proof.Verified <= 0 || proof.Verified > now || proof.Expires <= now || proof.Expires-proof.Verified > maxReceiptSeconds {
+	if proof.Verified <= 0 || proof.Verified > now.Unix() || proof.Expires <= now.Unix() || proof.Expires-proof.Verified > maxReceiptSeconds {
 		return errors.New("retention receipt is stale or outside its validity period")
 	}
-	if p.MinimumRemaining <= 0 || proof.RetainUntil < proof.Expires || proof.RetainUntil-now < p.MinimumRemaining {
+	// The deadline is an exact Unix second. Count only full seconds left.
+	first := now.Unix()
+	if now.Nanosecond() != 0 {
+		first++
+	}
+	if p.MinimumRemaining <= 0 || proof.RetainUntil < proof.Expires || proof.RetainUntil-first < p.MinimumRemaining {
 		return errors.New("replica protection ends before the required retention horizon")
 	}
 	return nil

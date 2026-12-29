@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json/v2"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -25,9 +26,13 @@ func TestRetentionProofBindsIndependentArchiveAndFreshness(t *testing.T) {
 		require.NoError(t, err)
 		return append(ed25519.Sign(signer, append([]byte(domain), data...)), data...)
 	}
-	verify := func(b []byte) error { return policy.verify(b, proof.Bucket, proof.Endpoint, checkpoint, now) }
+	verify := func(b []byte) error {
+		return policy.verify(b, proof.Bucket, proof.Endpoint, checkpoint, time.Unix(now, 0))
+	}
 	wire := sign(t, proof, receiptDomain)
 	require.NoError(t, verify(wire))
+	require.ErrorContains(t, policy.verify(wire, proof.Bucket, proof.Endpoint, checkpoint, time.Unix(now, 1)), "retention horizon")
+	require.NoError(t, policy.verify(wire, proof.Bucket, proof.Endpoint, checkpoint, time.Unix(now-1, 999_999_999)))
 	require.Error(t, verify(wire[:ed25519.SignatureSize]))
 	require.Error(t, verify(sign(t, proof, "unrelated")))
 	wire[0] ^= 1
@@ -36,7 +41,7 @@ func TestRetentionProofBindsIndependentArchiveAndFreshness(t *testing.T) {
 	require.NoError(t, err)
 	otherPolicy := policy
 	otherPolicy.PublicKey = other
-	require.Error(t, otherPolicy.verify(sign(t, proof, receiptDomain), proof.Bucket, proof.Endpoint, checkpoint, now))
+	require.Error(t, otherPolicy.verify(sign(t, proof, receiptDomain), proof.Bucket, proof.Endpoint, checkpoint, time.Unix(now, 0)))
 	for name, mutate := range map[string]func(*retentionProof){
 		"wrong bucket":       func(p *retentionProof) { p.Bucket = "other" },
 		"wrong endpoint":     func(p *retentionProof) { p.Endpoint = "https://primary.example" },
