@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -78,6 +79,9 @@ func (r S3Reader) Normalize() (S3Reader, error) {
 		*path, err = pathutil.ExpandHomeIn(r.env, *path)
 		if err != nil {
 			return r, err
+		}
+		if *path != "" && !filepath.IsAbs(*path) {
+			return r, errors.New("S3 reader key_file and checkpoint paths must be absolute or start with ~/")
 		}
 	}
 	return r, nil

@@ -126,9 +126,41 @@ func TestS3RevisionCodexPinnedPage(t *testing.T) {
 		assert.Contains(t, result.Command, rev.ManifestID)
 		assert.Contains(t, result.Command, "codex resume")
 		assertInstalledBytes(t, result.Paths, tc.want)
+		retry, err := installS3Revision(t.Context(), cfg, session, cwd, rev, tree)
+		require.NoError(t, err)
+		assert.Equal(t, "unchanged", retry.Status)
 		for _, name := range result.Paths {
 			assert.Contains(t, name, filepath.Join("s3-materialized", "laptop", rev.ManifestID, "sessions"))
 		}
+	}
+}
+
+func TestS3RevisionCodexRejectsLocalContinuation(t *testing.T) {
+	t.Parallel()
+	const thread = "11111111-1111-4111-8111-111111111111"
+	const first = "sessions/rollout-2026-01-01T01-00-00-" + thread + ".jsonl"
+	const next = "rollout-2026-01-02T01-00-00-" + thread + "_22222222-2222-4222-8222-222222222222.jsonl"
+	old := codexPageBytes(thread, "", 0)
+	page := codexPageBytes(thread, thread, len(old))
+	for _, subdir := range []string{"sessions", "archived_sessions"} {
+		t.Run(subdir, func(t *testing.T) {
+			t.Parallel()
+			cfg := config.Config{DataDir: t.TempDir()}
+			cwd := t.TempDir()
+			session, rev, tree := revisionFixture(t, parser.AgentCodex, "codex:"+thread, "codex:"+thread, map[string][]byte{first: old})
+			result, err := installS3Revision(t.Context(), cfg, session, cwd, rev, tree)
+			require.NoError(t, err)
+			require.Len(t, result.Paths, 1)
+			// A revert creates another page without changing the original rollout.
+			dir := filepath.Join(cfg.DataDir, "s3-materialized", session.Machine, rev.ManifestID, subdir, "2026", "01", "02")
+			require.NoError(t, os.MkdirAll(dir, 0o700))
+			child := filepath.Join(dir, next)
+			require.NoError(t, os.WriteFile(child, page, 0o600))
+			retry, err := installS3Revision(t.Context(), cfg, session, cwd, rev, tree)
+			require.ErrorIs(t, err, errDestinationDiffers)
+			assert.Empty(t, retry.Command)
+			assertInstalledBytes(t, []string{result.Paths[0], child}, [][]byte{old, page})
+		})
 	}
 }
 

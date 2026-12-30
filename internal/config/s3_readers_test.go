@@ -51,11 +51,15 @@ credentials_prefix = "LAB_"
 func TestS3ReaderRejectsUnsafeConfiguration(t *testing.T) {
 	t.Parallel()
 	plain := testS3Reader + "allow_plaintext = true\n"
+	home := t.TempDir()
+	env := environ.Of(map[string]string{"HOME": home, "USERPROFILE": home})
 	for _, tc := range []struct{ name, input, problem string }{
 		{"unknown field", plain + "access_key_id = 'secret'", "unknown S3 reader setting"},
 		{"missing mode", testS3Reader, "allow_plaintext"},
 		{"mixed modes", plain + "key_file = '/key'", "key_file"},
 		{"checkpoint on plaintext", plain + "checkpoint = '/pin'", "checkpoint"},
+		{"relative key", testS3Reader + "key_file = 'reader.json'", "must be absolute"},
+		{"relative checkpoint", testS3Reader + "key_file = '~/reader.json'\ncheckpoint = '../pin'", "must be absolute"},
 		{"invalid prefix", plain + "credentials_prefix = 'WRITER='", "credentials_prefix"},
 		{"invalid bucket", strings.Replace(plain, "work-history", "bucket/path", 1), "bucket"},
 		{"insecure remote", strings.Replace(plain, "https:", "http:", 1) + "allow_insecure_http = true", "HTTPS"},
@@ -68,7 +72,7 @@ func TestS3ReaderRejectsUnsafeConfiguration(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			var cfg Config
+			cfg := Config{env: env}
 			require.ErrorContains(t, cfg.applyConfigTOML(tc.input), tc.problem)
 		})
 	}

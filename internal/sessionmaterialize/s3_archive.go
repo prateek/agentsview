@@ -146,5 +146,5 @@ func installS3Codex(ctx context.Context, manifest rawsync.Manifest, tree *rawder
 			return Result{}, err
 		}
 	}
-	return installCodexAt(ctx, cwd, source, thread, pages, filepath.Join(home, "sessions"), home)
+	return installCodexAt(ctx, cwd, source, thread, pages, filepath.Join(home, "sessions"), home, true)
 }
