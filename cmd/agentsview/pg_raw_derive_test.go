@@ -155,6 +155,38 @@ func TestShellNoDaemonDoesNotLeakIntoTests(t *testing.T) {
 	}
 }
 
+func TestShellProviderPathsDoNotLeakIntoTests(t *testing.T) {
+	t.Parallel()
+	const fixture = "AVTEST_EXTERNAL_PROFILE"
+	if external := os.Getenv(fixture); external != "" {
+		cfg, err := config.LoadReadOnlyFor(config.ScopeLocal)
+		require.NoError(t, err)
+		assert.NotContains(t, cfg.DataDir, external)
+		assert.NotContains(t, cfg.T3StateDB, external)
+		for agent, dirs := range cfg.AgentDirs {
+			for _, dir := range dirs {
+				assert.NotContains(t, dir, external, "provider %s", agent)
+			}
+		}
+		return
+	}
+
+	root := t.TempDir()
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v")
+	cmd.Env = append(os.Environ(), testRuntimeRootVar+"=", fixture+"="+root)
+	for _, name := range []string{
+		"HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "AGENTSVIEW_DATA_DIR", "AGENT_VIEWER_DATA_DIR",
+		"CLAUDE_PROJECTS_DIR", "CODEX_HOME", "XDG_DATA_HOME",
+		"PI_CODING_AGENT_SESSION_DIR", "T3CODE_HOME", "ORCA_USER_DATA_PATH", "ORCA_USER_DATA",
+		"CODEBUDDY_CONFIG_DIR", "CRUSH_GLOBAL_DATA", "XDG_STATE_HOME",
+	} {
+		cmd.Env = append(cmd.Env, name+"="+root)
+	}
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", out)
+	assert.Contains(t, string(out), "--- PASS: "+t.Name())
+}
+
 func disableExternalNetworkForRealCLITest() {
 	base, ok := http.DefaultTransport.(*http.Transport)
 	if !ok {
@@ -210,14 +242,21 @@ const testRuntimeRootVar = "AVTEST_RUNTIME_ROOT"
 // runWithTestRuntimeRoot points XDG_RUNTIME_DIR at one short private directory
 // shared with helper child processes, which inherit the environment. Serve
 // tests with long t.TempDir data dirs put the Chrome host socket there, and
-// removing it at exit cleans up after children that tests kill. It also clears
-// the shell's daemon setting; individual tests may set their own.
+// removing it at exit cleans up after children that tests kill. Only the
+// outer test process clears shell settings. Helpers inherit fixture overrides.
 func runWithTestRuntimeRoot(m *testing.M) int {
 	if os.Getenv(testRuntimeRootVar) != "" {
 		return m.Run()
 	}
-	if err := os.Unsetenv("AGENTSVIEW_NO_DAEMON"); err != nil {
-		panic(err)
+	// Sync workers discover provider and meta-harness roots even when a
+	// test configures just one agent. Keep those defaults in a private home.
+	for _, name := range append(serviceRuntimeEnvVars(serviceKind{}),
+		"AGENTSVIEW_NO_DAEMON", "AGENTSVIEW_DATA_DIR", "AGENT_VIEWER_DATA_DIR",
+		"CODEBUDDY_CONFIG_DIR", "CRUSH_GLOBAL_DATA", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME",
+	) {
+		if err := os.Unsetenv(name); err != nil {
+			panic(err)
+		}
 	}
 	root, err := os.MkdirTemp("", "av")
 	if err != nil {
@@ -228,7 +267,14 @@ func runWithTestRuntimeRoot(m *testing.M) int {
 			panic(err)
 		}
 	}()
-	for key, value := range map[string]string{testRuntimeRootVar: root, "XDG_RUNTIME_DIR": root} {
+	home := filepath.Join(root, "home")
+	if err := os.Mkdir(home, 0o700); err != nil {
+		panic(err)
+	}
+	for key, value := range map[string]string{
+		testRuntimeRootVar: root, "XDG_RUNTIME_DIR": root,
+		"HOME": home, "USERPROFILE": home, "APPDATA": home, "LOCALAPPDATA": home,
+	} {
 		if err := os.Setenv(key, value); err != nil {
 			panic(err)
 		}
