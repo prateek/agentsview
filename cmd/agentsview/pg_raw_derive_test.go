@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -55,7 +56,7 @@ func TestPGRawRuntimeReadinessCancellationJoinsChild(t *testing.T) {
 	r := newPGRawRuntime(t.Context(), time.Hour, func(ctx context.Context) {
 		calls.Add(1)
 		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestPGRawRuntimeChild$")
-		cmd.Env = []string{"RAW_RUNTIME_CHILD=1"}
+		cmd.Env = append(testRuntimeRootEnv(), "RAW_RUNTIME_CHILD=1")
 		if err := cmd.Start(); err != nil {
 			entered <- nil
 			return
@@ -278,6 +279,16 @@ func runWithTestRuntimeRoot(m *testing.M) int {
 		if err := os.Setenv(key, value); err != nil {
 			panic(err)
 		}
+	}
+	// Windows locks Hegel's DLL in LOCALAPPDATA until the test process
+	// exits. Keep the home private and let its parent clean it up afterward.
+	if runtime.GOOS == "windows" {
+		cmd := exec.CommandContext(context.Background(), os.Args[0], os.Args[1:]...)
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+		if err := cmd.Run(); err != nil && cmd.ProcessState == nil {
+			panic(err)
+		}
+		return cmd.ProcessState.ExitCode()
 	}
 	return m.Run()
 }
