@@ -41,6 +41,7 @@ type rawS3Policy struct {
 }
 
 func (p *rawS3Policy) bind(store *rawcheckpoint.Store, c *rawcapture.Capturer, u *rawupload.Uploader) {
+	p.local.ArchiveMarker = rawSyncCheckpointPath(p.dataDir) + ".archive-required"
 	c.Authorize = func(ctx context.Context, m rawsync.Manifest, files *rawcapture.CapturedFiles) error {
 		return p.authorize(ctx, store, m, files)
 	}

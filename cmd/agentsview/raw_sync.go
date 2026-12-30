@@ -282,6 +282,9 @@ func rawSyncStoreLockedError() error {
 }
 
 func rawSyncErrorSuffix(err error) string {
+	if errors.Is(err, errS3Policy) {
+		return ": " + errS3Policy.Error()
+	}
 	reason := rawwatch.ClassifyError(err)
 	if reason == "" {
 		return ""

@@ -55,3 +55,32 @@ func TestCapturePolicyAllowsOnlyFreshMissingArchive(t *testing.T) {
 	_, err = policy.Blocked(ctx, name, nil)
 	require.Error(t, err)
 }
+
+func TestCapturePolicyOutboxMarker(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	marker := filepath.Join(t.TempDir(), "archive-required")
+	fresh := filepath.Join(t.TempDir(), "sessions.db")
+	policy := CapturePolicy{ArchiveMarker: marker}
+	blocked, err := policy.Blocked(ctx, fresh, nil)
+	require.NoError(t, err)
+	assert.False(t, blocked)
+	assert.NoFileExists(t, marker)
+
+	archive := testDB(t)
+	blocked, err = policy.Blocked(ctx, archive.path, nil)
+	require.NoError(t, err)
+	assert.False(t, blocked)
+	assert.FileExists(t, marker)
+
+	restarted := CapturePolicy{ArchiveMarker: marker}
+	_, err = restarted.Blocked(ctx, fresh, nil)
+	require.Error(t, err)
+	blocked, err = restarted.Blocked(ctx, archive.path, nil)
+	require.NoError(t, err)
+	assert.False(t, blocked)
+
+	bad := CapturePolicy{ArchiveMarker: filepath.Join(t.TempDir(), "missing", "marker")}
+	_, err = bad.Blocked(ctx, archive.path, nil)
+	require.Error(t, err)
+}

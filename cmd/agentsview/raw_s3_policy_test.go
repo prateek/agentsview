@@ -21,6 +21,12 @@ import (
 	"go.kenn.io/agentsview/internal/rawupload"
 )
 
+func TestRawS3PolicyLogRedactsSource(t *testing.T) {
+	t.Parallel()
+	wrapped := fmt.Errorf("retrying private-session.jsonl: %w", errS3Policy)
+	require.Equal(t, ": "+errS3Policy.Error(), rawSyncErrorSuffix(wrapped))
+}
+
 func TestRawS3PolicyConsent(t *testing.T) {
 	t.Setenv("AGENTSVIEW_DATA_DIR", t.TempDir())
 	for _, op := range []string{"backfill", "s3-watch", "s3-snapshot"} {
@@ -179,4 +185,32 @@ func TestRawS3PolicyOfflineAppendRechecksPriorObjects(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 1, status.PendingGenerations)
 	assert.Zero(t, status.PermanentFailures)
+}
+
+func TestRawS3PolicyRestartRequiresPreviouslyObservedArchive(t *testing.T) {
+	data, root := t.TempDir(), t.TempDir()
+	t.Setenv("AGENTSVIEW_DATA_DIR", data)
+	path := filepath.Join(data, "sessions.db")
+	rawtest.Claude(t, root)
+	t.Run("queue before exclusion", func(t *testing.T) {
+		ctx := t.Context()
+		archive, err := db.OpenIsolated(ctx, path)
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, archive.Close()) })
+		require.NoError(t, archive.UpsertSession(ctx, db.Session{ID: rawtest.ClaudeID, Agent: "claude", Project: "project", Machine: "local"}))
+		_, c, _, _ := policyPipeline(t, data)
+		require.Equal(t, rawcapture.StatusCaptured, capturePolicyClaude(t, c, root, rawtest.ClaudeID).Status)
+		require.NoError(t, archive.SoftDeleteSession(ctx, rawtest.ClaudeID))
+	})
+	require.NoError(t, os.Rename(path, path+".saved"))
+	store, _, uploader, remote := policyPipeline(t, data)
+	_, found, err := uploader.UploadNext(t.Context())
+	require.True(t, found)
+	require.ErrorIs(t, err, errS3Policy)
+	assert.Zero(t, remote.probes)
+	assert.Zero(t, remote.commits)
+	assert.NoFileExists(t, path)
+	status, err := store.ClientStatus(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, 1, status.PendingGenerations)
 }

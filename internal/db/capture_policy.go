@@ -6,13 +6,18 @@ import (
 	"errors"
 	"os"
 	"sync/atomic"
+
+	"go.kenn.io/kit/atomicfile"
 )
 
 // CapturePolicy remembers whether a writer has observed a local session
 // archive. A fresh profile may only have an outbox. A previously observed
 // archive disappearing during a swap is never permission to upload.
 type CapturePolicy struct {
-	seen atomic.Bool
+	// ArchiveMarker keeps the archive requirement across writer restarts.
+	// Leave it empty for checks that must never write to the outbox.
+	ArchiveMarker string
+	seen          atomic.Bool
 }
 
 // Blocked checks the current deletion policy without opening an archive
@@ -27,14 +32,22 @@ func (p *CapturePolicy) Blocked(ctx context.Context, path string, ids []string) 
 		return true, errors.New("cannot check capture policy during archive recovery")
 	}
 	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) && !p.seen.Load() {
-		for _, suffix := range []string{".failed", "-wal", "-shm"} {
-			if _, err := os.Lstat(path + suffix); !errors.Is(err, os.ErrNotExist) {
+		for _, evidence := range []string{path + ".failed", path + "-wal", path + "-shm", p.ArchiveMarker} {
+			if evidence == "" {
+				continue
+			}
+			if _, err := os.Lstat(evidence); !errors.Is(err, os.ErrNotExist) {
 				return true, errors.New("cannot check capture policy of a missing archive")
 			}
 		}
 		return false, nil
 	} else if err != nil {
 		return false, err
+	}
+	if p.ArchiveMarker != "" && !p.seen.Load() {
+		if err := atomicfile.WriteNew(p.ArchiveMarker, nil, atomicfile.WithPrivate()); err != nil && !errors.Is(err, os.ErrExist) {
+			return true, err
+		}
 	}
 	p.seen.Store(true)
 	conn, err := sql.Open(sqliteArchiveDriverName, makeDSN(path, true))
