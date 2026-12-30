@@ -9,6 +9,7 @@ import (
 	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/db"
 	"go.kenn.io/agentsview/internal/poller"
+	"go.kenn.io/agentsview/internal/raws3"
 	"go.kenn.io/agentsview/internal/sync"
 )
 
@@ -55,6 +56,7 @@ func Jobs(ingestion Ingestion, database *db.DB, engine *sync.Engine, emitter syn
 	slots := make(chan struct{}, 2)
 	var jobs []poller.Job
 	for _, source := range ingestion.Config().S3Readers {
+		var memo raws3.PollMemo
 		jobs = append(jobs, poller.Job{
 			Name: "s3-archive-reader-" + source.Name, Interval: 5 * time.Minute,
 			Jitter: 15 * time.Second, RunAtStart: true,
@@ -71,7 +73,7 @@ func Jobs(ingestion Ingestion, database *db.DB, engine *sync.Engine, emitter syn
 					return context.Canceled
 				}
 				defer done()
-				report, err := Refresh(ctx, ingestion.Config(), source, database, engine)
+				report, err := refreshWithin(ctx, ingestion.Config(), source, database, engine, refreshLimit, &memo)
 				ingestion.S3Finished(source.Name, err == nil)
 				if report.Indexed > 0 && emitter != nil {
 					emitter.Emit("sessions")

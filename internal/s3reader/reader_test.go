@@ -155,7 +155,7 @@ func TestS3RefreshCancelsStalledReader(t *testing.T) {
 	database, err := db.OpenIsolatedContext(t.Context(), filepath.Join(dir, "sessions.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, database.Close()) })
-	report, err := refreshWithin(t.Context(), config.Config{DataDir: dir}, cfg, database, nil, time.Second)
+	report, err := refreshWithin(t.Context(), config.Config{DataDir: dir}, cfg, database, nil, time.Second, nil)
 	assert.Equal(t, "timeout", report.FailureClass)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Len(t, started, 1)

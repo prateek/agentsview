@@ -3,18 +3,58 @@ package raws3
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"log"
 	"strings"
 	"time"
 
+	"filippo.io/age"
 	"go.kenn.io/agentsview/internal/rawsync"
 	"go.kenn.io/kit/objectstore"
 	"golang.org/x/sync/errgroup"
 )
 
-// Commit checks need ancestry, not transcript entries. Retain only the
-// immutable fields under the writer lock. Recovery always rereads the slot.
+// PollMemo belongs to one serial polling job. It never stores entries or
+// object bytes. A new reader credential or archive identity starts cold.
+type PollMemo struct {
+	binding [sha256.Size]byte
+	rows    commitMemo
+}
+
+// PollCatalog returns complete heads and ancestry only for older slots.
+// Ordinary catalog and recovery calls never consume polling summaries.
+func (s *Store) PollCatalog(ctx context.Context, memo *PollMemo, credentials [sha256.Size]byte) ([]Revision, error) {
+	s.commitMu.Lock()
+	defer s.commitMu.Unlock()
+	if !s.ReadOnly() {
+		return nil, errors.New("polling requires a read-only S3 archive")
+	}
+	if memo == nil {
+		return s.history(ctx, "", nil)
+	}
+	h := sha256.New()
+	h.Write(credentials[:])
+	h.Write([]byte(s.binding()))
+	if s.keys != nil {
+		// Two reader identities can share the same archive binding.
+		switch id := s.keys.identity.(type) {
+		case *age.HybridIdentity:
+			h.Write([]byte(id.Recipient().String()))
+		case *age.X25519Identity:
+			h.Write([]byte(id.Recipient().String()))
+		default:
+			return s.history(ctx, "", nil)
+		}
+	}
+	binding := [sha256.Size]byte(h.Sum(nil))
+	if memo.binding != binding || memo.rows == nil {
+		*memo = PollMemo{binding: binding, rows: make(commitMemo)}
+	}
+	return s.history(ctx, "", memo.rows)
+}
+
+// Commit checks need ancestry, not transcript entries.
 type commitMemo map[catalogKey]Revision
 
 func (memo commitMemo) remember(key catalogKey, r Revision) {
@@ -91,8 +131,10 @@ func (s *Store) fetchCommits(ctx context.Context, items []listedCommit, source s
 			break
 		}
 		item := &items[i]
-		if source != "" {
-			if rev, ok := memo[item.key]; ok {
+		if rev, ok := memo[item.key]; ok {
+			// A poll must reload a former ancestor if its successor vanishes.
+			historical := s.ReadOnly() && i+1 < len(items) && items[i+1].row.Key == s.commitKey(rev.Manifest, rev.Generation+1)
+			if source != "" || historical {
 				revs[i] = rev
 				continue
 			}
@@ -170,7 +212,11 @@ func (s *Store) decodeHistory(ctx context.Context, rows catalogRows, source stri
 		if s.commitKey(rev.Manifest, rev.Generation) != items[i].row.Key || rev.Manifest.ExpectedParentReceipt != parent {
 			return nil, errors.New("S3 source sequence or parent mismatch")
 		}
-		memo.remember(items[i].key, *rev)
+		// Bound the per-job working set independently of archive size.
+		// Source keys can be 4 KiB, so skip unusually long ones.
+		if !s.ReadOnly() || (len(memo) < 2048 && len(rev.Manifest.SourceKey) <= 512) {
+			memo.remember(items[i].key, *rev)
+		}
 	}
 	return revs, nil
 }

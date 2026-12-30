@@ -253,7 +253,7 @@ func slot(m rawsync.Manifest, n int64) string { return fmt.Sprintf("%s%020d", so
 func (s *Store) Catalog(ctx context.Context) ([]Revision, error) {
 	s.commitMu.Lock()
 	defer s.commitMu.Unlock()
-	return s.history(ctx, "")
+	return s.history(ctx, "", nil)
 }
 
 type catalogSize struct {
@@ -303,7 +303,7 @@ func (s *Store) listRows(ctx context.Context, prefix string) (catalogRows, error
 // A single writer measures all commit metadata once before its first
 // publication. Later commits need only their source's chain unless the
 // checkpoint requires verification of every source. Readers pass no source.
-func (s *Store) history(ctx context.Context, source string) ([]Revision, error) {
+func (s *Store) history(ctx context.Context, source string, memo commitMemo) ([]Revision, error) {
 	prefix := "commits/"
 	if source != "" && s.checkpoint == "" && s.commits != nil {
 		prefix = source
@@ -316,10 +316,13 @@ func (s *Store) history(ctx context.Context, source string) ([]Revision, error) 
 		size := rows.size
 		s.commits = &size
 	}
-	if !s.ReadOnly() && s.verified == nil {
-		s.verified = make(commitMemo)
+	if !s.ReadOnly() {
+		if s.verified == nil {
+			s.verified = make(commitMemo)
+		}
+		memo = s.verified
 	}
-	revs, err := s.decodeHistory(ctx, rows, source, s.verified)
+	revs, err := s.decodeHistory(ctx, rows, source, memo)
 	if err != nil {
 		return nil, err
 	}
@@ -368,7 +371,7 @@ func (s *Store) CommitManifest(ctx context.Context, m rawsync.Manifest) (rawsync
 	// even when no checkpoint file was requested.
 	s.commitMu.Lock()
 	defer s.commitMu.Unlock()
-	history, err := s.history(ctx, s.commitPrefix(m))
+	history, err := s.history(ctx, s.commitPrefix(m), nil)
 	if err != nil {
 		return zero, err
 	}

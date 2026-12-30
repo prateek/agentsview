@@ -37,12 +37,12 @@ type reader struct {
 // Refresh follows only complete heads of a validated catalog. With no
 // engine, the one-shot caller must own the local archive's writer lock.
 func Refresh(ctx context.Context, cfg config.Config, source config.S3Reader, database *db.DB, engine *syncer.Engine) (Report, error) {
-	return refreshWithin(ctx, cfg, source, database, engine, refreshLimit)
+	return refreshWithin(ctx, cfg, source, database, engine, refreshLimit, nil)
 }
 
 // A stalled endpoint cannot hold the archive lock or starve other
 // subscriptions indefinitely. Completed sources resume from SQLite.
-func refreshWithin(ctx context.Context, cfg config.Config, source config.S3Reader, database *db.DB, engine *syncer.Engine, limit time.Duration) (Report, error) {
+func refreshWithin(ctx context.Context, cfg config.Config, source config.S3Reader, database *db.DB, engine *syncer.Engine, limit time.Duration, memo *raws3.PollMemo) (Report, error) {
 	attempt := time.Now().UTC()
 	report := Report{Machine: source.Name, AttemptedAt: attempt}
 	if database == nil {
@@ -55,7 +55,7 @@ func refreshWithin(ctx context.Context, cfg config.Config, source config.S3Reade
 		return report.failure("status", err)
 	}
 	r := reader{cfg: cfg, name: source.Name, database: database, engine: engine, resumeAfter: previous.ResumeAfter}
-	store, binding, err := Open(runCtx, source)
+	store, binding, err := openReader(runCtx, source, memo)
 	if err != nil {
 		report, err = report.failure("open", err)
 	} else {

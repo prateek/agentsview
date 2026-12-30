@@ -225,3 +225,51 @@ func TestMissingObjectsProbesThenAuthenticates(t *testing.T) {
 		})
 	}
 }
+
+func TestPollCatalogReusesOnlyVerifiedAncestors(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	w, reader, recovery, root := encryptedStore(t)
+	b := &countedCatalog{objectBackend: w.objects, root: root}
+	w.objects, reader.objects, recovery.objects = b, b, b
+	var memo PollMemo
+	var credentials [sha256.Size]byte
+	var parent, lastPath string
+	const generations = 12
+	for i := range generations {
+		m := putHistoryFile(t, w, "source", parent, strconv.Itoa(i))
+		receipt, err := w.CommitManifest(ctx, m)
+		require.NoError(t, err)
+		parent = receipt.Receipt
+		lastPath = filepath.Join(root, w.commitKey(m, int64(i+1)))
+	}
+	b.commits.Store(0)
+	poll := func(store *Store, expected int64) {
+		t.Helper()
+		rows, err := store.PollCatalog(ctx, &memo, credentials)
+		require.NoError(t, err)
+		require.Len(t, rows, generations)
+		require.NotEmpty(t, rows[generations-1].Manifest.Entries)
+		require.Equal(t, expected, b.commits.Swap(0))
+	}
+	poll(reader, generations)
+	poll(reader, 1)
+	for _, rev := range memo.rows {
+		require.Nil(t, rev.Manifest.Entries)
+	}
+	credentials[0]++
+	poll(reader, generations)
+	poll(recovery, generations)
+	poll(recovery, 1)
+	all, err := recovery.Catalog(ctx)
+	require.NoError(t, err)
+	require.NotEmpty(t, all[0].Manifest.Entries)
+	require.Equal(t, int64(generations), b.commits.Swap(0))
+	b.unversioned = true
+	poll(recovery, generations)
+	b.unversioned = false
+	require.NoError(t, os.Remove(lastPath))
+	_, err = recovery.PollCatalog(ctx, &memo, credentials)
+	require.ErrorContains(t, err, "missing a checkpointed generation")
+	require.Equal(t, int64(1), b.commits.Load(), "a newly exposed head must be reloaded")
+}
