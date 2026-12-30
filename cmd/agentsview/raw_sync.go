@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -21,11 +20,11 @@ import (
 	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/db"
 	"go.kenn.io/agentsview/internal/parser"
-	"go.kenn.io/agentsview/internal/pathutil"
 	"go.kenn.io/agentsview/internal/rawcapture"
 	"go.kenn.io/agentsview/internal/rawcheckpoint"
 	"go.kenn.io/agentsview/internal/rawclient"
 	"go.kenn.io/agentsview/internal/raws3"
+	"go.kenn.io/agentsview/internal/rawselection"
 	"go.kenn.io/agentsview/internal/rawupload"
 	"go.kenn.io/agentsview/internal/rawwatch"
 	syncpkg "go.kenn.io/agentsview/internal/sync"
@@ -72,7 +71,7 @@ func newRawSyncCommand() *cobra.Command {
 	}
 	cmd.AddCommand(newRawSyncWatchCommand())
 	cmd.AddCommand(newRawSyncBackfillCommand(), newRawS3Read(false), newRawS3Read(true))
-	cmd.AddCommand(newRawS3Keygen())
+	cmd.AddCommand(newRawS3Keygen(), newRawS3Protect(), newRawS3ReaderCommand(false), newRawS3ReaderCommand(true))
 	cmd.AddCommand(newRawS3Cache(false), newRawS3Cache(true), newRawS3EvictNative())
 	cmd.AddCommand(newRawS3PushCommand(false), newRawS3PushCommand(true))
 	cmd.AddCommand(newRawSyncStatusCommand())
@@ -209,7 +208,7 @@ func openRawSyncRuntime(
 	if conn.archive != nil {
 		selected = conn.archive.providers
 	}
-	providers, roots, err := rawSyncProvidersAndRoots(ctx, appCfg, selected...)
+	providers, roots, err := rawselection.Watch(ctx, appCfg, selected...)
 	if err != nil {
 		return nil, err
 	}
@@ -220,6 +219,16 @@ func openRawSyncRuntime(
 	store, err := rawcheckpoint.Open(ctx, checkpointPath)
 	if err != nil {
 		return nil, err
+	}
+	if conn.archive != nil {
+		err = store.CheckDestination(ctx, conn.Server)
+		if errors.Is(err, rawcheckpoint.ErrDestinationUnknown) {
+			err = conn.archive.verifyMode(ctx)
+		}
+		if err != nil {
+			_ = store.Close()
+			return nil, err
+		}
 	}
 	if err := store.EnsureDevice(ctx, conn.DeviceID); err != nil {
 		_ = store.Close()
@@ -232,7 +241,7 @@ func openRawSyncRuntime(
 	var client rawupload.Transport
 	newAuditor := rawwatch.NewAuditor
 	if conn.archive != nil {
-		client = conn.archive.store
+		client = conn.archive
 		newAuditor = rawwatch.NewArchiveAuditor
 	} else {
 		client, err = rawclient.NewClient(rawclient.Config{
@@ -244,6 +253,10 @@ func openRawSyncRuntime(
 		}
 	}
 	capturer, uploader := newRawSyncPipeline(store, client, conn.DeviceID, conn.archive != nil)
+	if conn.archive != nil {
+		policy := rawS3Policy{dataDir: appCfg.DataDir, allowFullContent: conn.archive.allowFullContent, remote: conn.archive}
+		policy.bind(store, capturer, uploader)
+	}
 	auditor := newAuditor(store, capturer, auditLimit)
 	worker := rawwatch.NewWorker(providers, capturer, auditor, uploader)
 	return &rawSyncRuntime{
@@ -269,6 +282,9 @@ func rawSyncStoreLockedError() error {
 }
 
 func rawSyncErrorSuffix(err error) string {
+	if errors.Is(err, errS3Policy) {
+		return ": " + errS3Policy.Error()
+	}
 	reason := rawwatch.ClassifyError(err)
 	if reason == "" {
 		return ""
@@ -521,184 +537,6 @@ func rawSyncWatchCallback(
 		}
 		return nil
 	}
-}
-
-func rawSyncProvidersAndRoots(
-	ctx context.Context,
-	cfg config.Config,
-	selected ...string,
-) ([]parser.Provider, []syncpkg.WatchRoot, error) {
-	var providers []parser.Provider
-	rootIndex := make(map[string]int)
-	var roots []syncpkg.WatchRoot
-	for _, factory := range cfg.LocalProviderFactories() {
-		if factory.Capabilities().RawCapture.Support != parser.CapabilitySupported {
-			continue
-		}
-		def := factory.Definition()
-		if len(selected) > 0 && !slices.Contains(selected, string(def.Type)) {
-			continue
-		}
-		providerConfig, err := rawSyncProviderConfig(cfg, def.Type)
-		if err != nil {
-			return nil, nil, err
-		}
-		configuredRoots := providerConfig.Roots
-		if len(configuredRoots) == 0 {
-			continue
-		}
-		provider := factory.NewProvider(providerConfig)
-		watchRoots, err := parser.ResolveWatchRoots(ctx, provider)
-		if err != nil {
-			return nil, nil, fmt.Errorf("raw-sync watch roots for %s: %w", def.Type, err)
-		}
-		providers = append(providers, provider)
-		for _, planned := range watchRoots {
-			path := filepath.Clean(planned.Path)
-			info, statErr := os.Stat(path)
-			exists := statErr == nil && info != nil && info.IsDir()
-			if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
-				return nil, nil, fmt.Errorf("raw-sync inspect watch root: %w", statErr)
-			}
-			scope := syncpkg.WatchScope{
-				Agent:   string(def.Type),
-				SyncDir: rawSyncConfiguredRootForPath(configuredRoots, path),
-			}
-			if index, found := rootIndex[path]; found {
-				if index < 0 || index >= len(roots) {
-					return nil, nil, errors.New("raw-sync watch root index is invalid")
-				}
-				root := &roots[index]
-				root.MaxDepth = syncpkg.MergeWatchDepth(
-					root.Recursive, root.MaxDepth, planned.Recursive, planned.MaxDepth,
-				)
-				root.ExtraDirectories = syncpkg.MergeExtraDirectories(
-					root.ExtraDirectories, planned.ExtraDirectories,
-				)
-				root.Recursive = root.Recursive || planned.Recursive
-				root.Exists = root.Exists || exists
-				if !slices.Contains(root.Scopes, scope) {
-					root.Scopes = append(root.Scopes, scope)
-				}
-				continue
-			}
-			rootIndex[path] = len(roots)
-			roots = append(roots, syncpkg.WatchRoot{
-				Path: path, Recursive: planned.Recursive, Exists: exists,
-				MaxDepth: syncpkg.MergeWatchDepth(
-					planned.Recursive, planned.MaxDepth, false, 0,
-				),
-				ExtraDirectories: syncpkg.MergeExtraDirectories(nil, planned.ExtraDirectories),
-				Scopes:           []syncpkg.WatchScope{scope},
-			})
-		}
-	}
-	return providers, roots, nil
-}
-
-// rawSyncProviderConfig builds the provider configuration raw sync captures
-// with. Watch and backfill share it so both see roots in the same order, which
-// decides the owning root of a file under overlapping roots.
-func rawSyncProviderConfig(cfg config.Config, agent parser.AgentType) (parser.ProviderConfig, error) {
-	roots := rawSyncFilesystemRoots(cfg.ResolveDirs(agent))
-	for index, root := range roots {
-		absoluteRoot, err := filepath.Abs(root)
-		if err != nil {
-			return parser.ProviderConfig{}, fmt.Errorf(
-				"raw-sync resolve configured root for %s: %w", agent, err,
-			)
-		}
-		roots[index] = absoluteRoot
-	}
-	if agent == parser.AgentHermes {
-		roots = hermesRawSyncRoots(roots, cfg.ProviderMetadata[agent])
-	}
-	return parser.ProviderConfig{
-		Roots: roots, Machine: cfg.LocalSessionMachine(),
-		SourceMachines:            cfg.SourceMachines[agent],
-		RawCaptureHermesSpellings: agent == parser.AgentHermes,
-	}, nil
-}
-
-// hermesRawSyncRoots restores, per recorded spelling, the selector that
-// configuration resolved away, so each role has its own string. A .../state.db
-// stays that file under its resolved parent (an unresolvable parent keeps the
-// spelling). A bare .../sessions linking outside its home selects the home's
-// state.db; one inside stays <home>/sessions, link leaf kept. A container that
-// collides with a real bare sessions root keeps its lexical selector. Any other
-// spelling keeps the resolved root unless that string would read as another
-// role, and then selects <root>/state.db. Local parsing keeps configured roots.
-func hermesRawSyncRoots(roots []string, spellings map[string][]string) []string {
-	out := make([]string, 0, len(roots))
-	add := func(root string) {
-		if !slices.Contains(out, root) {
-			out = append(out, root)
-		}
-	}
-	for _, root := range roots {
-		names := spellings[root]
-		if len(names) == 0 {
-			add(root)
-			continue
-		}
-		containerSpelled := slices.ContainsFunc(names, parser.IsHermesProfilesContainerPath)
-		collides := parser.HermesRawContainerCollides(root, names)
-		for _, spelling := range names {
-			name := filepath.Base(spelling)
-			home, err := pathutil.ResolveAbsolute(filepath.Dir(spelling))
-			switch {
-			case name == "state.db" && err != nil:
-				add(spelling)
-			case name == "state.db",
-				name == "sessions" && err == nil && !parser.RawCapturePathWithin(home, root):
-				// The selector keeps this directory as the home, named sessions or not.
-				add(filepath.Join(home, "state.db"))
-			case name == "sessions" && err == nil,
-				collides && parser.IsHermesProfilesContainerPath(spelling):
-				// Bare: the parent is the home. A colliding container keeps its
-				// lexical selector, since a real bare sessions dir selects root.
-				add(parser.HermesRawSelector(spelling))
-			case name == "sessions" || parser.IsHermesProfilesContainerPath(spelling):
-				add(root)
-			case containerSpelled || parser.IsHermesProfilesContainerPath(root) ||
-				filepath.Base(root) == "sessions" || filepath.Base(root) == "state.db":
-				add(filepath.Join(root, "state.db"))
-			default:
-				add(root)
-			}
-		}
-	}
-	return out
-}
-
-func rawSyncFilesystemRoots(roots []string) []string {
-	return slices.DeleteFunc(append([]string(nil), roots...), func(root string) bool {
-		return root == "" || rawSyncS3Root(root)
-	})
-}
-
-func rawSyncS3Root(root string) bool {
-	return strings.HasPrefix(strings.ToLower(root), "s3://")
-}
-
-func rawSyncConfiguredRootForPath(configuredRoots []string, watchPath string) string {
-	best := ""
-	for _, candidate := range configuredRoots {
-		candidate = filepath.Clean(candidate)
-		relative, err := filepath.Rel(candidate, watchPath)
-		if err != nil || relative == ".." || strings.HasPrefix(
-			relative, ".."+string(filepath.Separator),
-		) {
-			continue
-		}
-		if len(candidate) > len(best) {
-			best = candidate
-		}
-	}
-	if best != "" {
-		return best
-	}
-	return watchPath
 }
 
 func runRawSyncStatus(ctx context.Context, out io.Writer) error {

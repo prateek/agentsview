@@ -88,6 +88,10 @@ func validateArchiveDeviceTx(ctx context.Context, tx *sql.Tx, device string) err
 	if err := config.ValidateInstallationID(device); err != nil {
 		return err
 	}
+	return rejectLocalMachineTx(ctx, tx, device)
+}
+
+func rejectLocalMachineTx(ctx context.Context, tx *sql.Tx, device string) error {
 	var local bool
 	err := tx.QueryRowContext(ctx, `WITH RECURSIVE related(machine) AS (
 		SELECT ? UNION SELECT p.value FROM pg_sync_state p JOIN related r ON p.key=?||r.machine

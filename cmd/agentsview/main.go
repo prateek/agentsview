@@ -37,6 +37,7 @@ import (
 	"go.kenn.io/agentsview/internal/rawwatch"
 	"go.kenn.io/agentsview/internal/recall/extract"
 	"go.kenn.io/agentsview/internal/remotesync"
+	"go.kenn.io/agentsview/internal/s3reader"
 	"go.kenn.io/agentsview/internal/secrets"
 	"go.kenn.io/agentsview/internal/server"
 	"go.kenn.io/agentsview/internal/signals"
@@ -201,6 +202,9 @@ func runServe(ctx context.Context, cfg config.Config, opts serveOptions, restart
 	start := time.Now()
 	applyServeMemoryLimit(debug.SetMemoryLimit)
 
+	if err := s3reader.ValidateRoots(ctx, cfg); err != nil {
+		return err
+	}
 	if err := validateServeConfig(cfg); err != nil {
 		fatal("invalid serve config: %v", err)
 	}
@@ -653,6 +657,9 @@ func runServe(ctx context.Context, cfg config.Config, opts serveOptions, restart
 	if !database.ReadOnly() {
 		jobs = append(jobs, conversationPruneJob(database, idleTracker), launchParentJob(cfg.DataDir, database, emitter, idleTracker))
 		if engine != nil && ingestion != nil && !cfg.NoSync && !archiveOnly {
+			if len(cfg.S3Readers) != 0 {
+				jobs = append(jobs, s3reader.Jobs(ingestion, database, engine, emitter, idleTracker.BeginWork)...)
+			}
 			jobs = append(jobs,
 				codexRetryLogJob(engine, idleTracker, ingestion.Active),
 				t3DelegationsJob(config.T3StateDBPath(), cfg.DataDir, database, emitter, idleTracker, ingestion.Active),

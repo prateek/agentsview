@@ -2171,6 +2171,88 @@ See [Filesystem Session Sync](/docs/filesystem-sync/) for multi-machine
 examples, transport safety, ID deduplication, watcher behavior, and how this
 compares with PostgreSQL.
 
+### Following versioned S3 archives
+
+Use one `[[s3_readers]]` entry per writing machine to search its
+[versioned history](/docs/commands/#push-raw-history-to-s3) in your local
+archive. Each writer owns one dedicated bucket. For buckets containing
+ordinary transcript files, use [S3-compatible session sources](#s3-compatible-session-sources).
+
+```toml
+[[s3_readers]]
+name = "laptop"
+bucket = "example-history"
+endpoint = "https://storage.example.org"
+region = "auto"
+credentials_prefix = "LAPTOP_"
+key_file = "~/.config/agentsview/reader.json"
+# checkpoint = "~/.config/agentsview/history.checkpoint"
+```
+
+Set the endpoint to the provider's direct HTTPS origin without a path.
+Use the provider's region. For a local MinIO test only, you can set
+`allow_insecure_http = true` with an HTTP endpoint on `127.0.0.1` or
+`[::1]`. Supply `LAPTOP_AWS_ACCESS_KEY_ID`, `LAPTOP_AWS_SECRET_ACCESS_KEY`
+and, for temporary credentials, `LAPTOP_AWS_SESSION_TOKEN` in the daemon
+environment. Omitting `credentials_prefix` uses the unprefixed AWS variables.
+Grant only list and read access, including access to the bucket mode marker.
+
+For [encrypted history](/docs/commands/#encrypt-a-new-s3-archive), use a
+reader key. A recovery key also works. AgentsView refuses a writer key.
+Use absolute paths or paths starting with `~/` for `key_file` and `checkpoint`
+so the daemon and CLI always read the same files.
+Use a regular file owned by the process user with mode `0600`. In a container,
+copy a projected secret to a private directory owned by the runtime user
+before starting AgentsView. A symlink or a `0400` file will fail the check.
+Keep the directory outside watched roots. Restart after rotating credentials.
+
+A trusted checkpoint from the writer helps detect missing history on
+first use. Without one, a new reader can accept a complete older catalog.
+After observing a revision, the reader rejects catalogs that omit it or
+roll back that source. For an existing plaintext bucket replace `key_file`
+with `allow_plaintext = true` and omit `checkpoint`. Plaintext mode relies
+on trusted storage and writers.
+
+Choose a permanent name with lowercase letters, digits and internal hyphens.
+Keep it distinct from local and remote sources. On the first nonempty
+verified catalog, SQLite binds the name to the endpoint, bucket and
+archive mode, including the encryption identities. An empty bucket cannot
+erase an existing binding.
+Removing an entry stops future refreshes after restart. It leaves local
+history and its binding intact. Use a different data directory for a fresh
+start. A profile with configured readers or saved reader bindings cannot
+push its archive to PostgreSQL or ClickHouse. Use a separate profile for
+replication. Protect other exports and backups as you would local sessions.
+
+Before upgrading, stop the daemon and back up the profile. This version
+advances writable archives to data version 278, even without a subscription.
+Older binaries refuse that version to prevent loss of reader ownership
+records. For rollback, use the earlier binary with its matching pre-upgrade
+backup. Keep the newer profile, keys, checkpoint and queued work intact.
+
+Restart the daemon to apply subscription changes. With ingestion enabled,
+the reader checks at startup and about every five minutes while active.
+Each reader backs off independently. If a check falls due during idle,
+the daemon catches up on wake. A pass has up to ten minutes. It lists
+the complete commit history and reuses verified records whose object
+versions still match. A private local cache lets the next pass reuse
+completed manifest downloads after a timeout. A failed listing or a hard
+shutdown can lose that progress. Servers without stable object validators
+require fresh downloads. Listing and local verification still scale with
+history. Missing history still fails verification.
+The [archive limits](/docs/commands/#push-raw-history-to-s3)
+apply. The reader follows individual sources independently. Use snapshot
+restore when you need one specific inventory. `--no-sync` disables automatic
+refreshes.
+
+Keep the data directory private and both `s3-reader-scratch` and
+`s3-materialized` outside all watched roots. SQLite, temporary files and
+installed homes can contain plaintext even with encrypted storage. Temporary
+files left by an interrupted read are cleaned on the next use of scratch
+space. Installed homes persist. Removing local files never deletes bucket
+objects. See [Search a versioned S3 archive](/docs/commands/#search-a-versioned-s3-archive)
+for manual refresh, progress and native resume.
+
 ### S3-Compatible Session Sources
 
 Claude, Codex, Cursor, and IcodeMate session roots can also be `s3://` URIs.

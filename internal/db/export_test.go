@@ -43,3 +43,15 @@ func InstallDataVersionSessionScopesForTest(scopes map[int]string) func() {
 	dataVersionSessionScopes = scopes
 	return func() { dataVersionSessionScopes = previous }
 }
+
+// Reuse the database fixtures for the archive integration tests in db_test.
+const S3ReaderDataVersionForTest = s3ReaderDataVersion
+
+var (
+	MessageCountWriteForTest       = messageCountWrite
+	RequireSessionMessageCount     = requireSessionMessageCount
+	NewScratchStagedResultsForTest = newScratchStagedResults
+	CreateClosedTestDB             = createClosedTestDB
+	OpenReadOnlyTestDB             = openReadOnlyTestDB
+	ExecRawSQLiteForTest           = execRawSQLite
+)

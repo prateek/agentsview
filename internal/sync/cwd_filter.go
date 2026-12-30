@@ -66,6 +66,11 @@ func (f cwdPrefixFilter) allows(cwd string) bool {
 	return false
 }
 
+// CaptureAllowsCwd uses the same local workspace boundary as ingestion.
+func CaptureAllowsCwd(prefixes []string, cwd string) bool {
+	return newCwdPrefixFilter(prefixes).allows(cwd)
+}
+
 // sourceAllowsParserExclusions reports whether a source's parser
 // exclusions (including engine stale-row cleanup) may delete archived
 // rows. When the cwd allow-list is active, a source proves it is

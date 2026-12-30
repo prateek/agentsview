@@ -32,6 +32,9 @@ type Materializer struct {
 	Store         ObjectStore
 	BaseDir       string
 	MaxTotalBytes int64
+	// SyncFiles flushes file contents for callers that retain the reconstructed
+	// entries beyond the lifetime of the temporary tree.
+	SyncFiles bool
 	// removeTree overrides tree removal for tests. Production removal
 	// chmods directories writable again and removes the private tree.
 	removeTree func(string) error
@@ -256,6 +259,11 @@ func (m Materializer) materializeEntry(
 	}
 	if written != entry.Length {
 		return fmt.Errorf("%w: materialized entry length is inconsistent", rawsync.ErrInvalid)
+	}
+	if m.SyncFiles {
+		if err := file.Sync(); err != nil {
+			return fmt.Errorf("syncing materialized raw entry: %w", err)
+		}
 	}
 	if err := file.Close(); err != nil {
 		return fmt.Errorf("closing materialized raw entry: %w", err)

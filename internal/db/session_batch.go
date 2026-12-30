@@ -20,6 +20,7 @@ import (
 // and the data version to stamp after messages are written.
 type SessionBatchWrite struct {
 	artifactImport bool
+	s3Source       string
 	CodexForkState *CodexForkState
 	// StagedToolKeys maps final occurrence keys back to the parsed scratch keys.
 	StagedToolKeys    map[string]string
@@ -341,6 +342,13 @@ func (db *DB) WriteSessionBatchAtomic(ctx context.Context,
 	writes []SessionBatchWrite,
 	beforeCommit ...func() error,
 ) (SessionBatchResult, error) {
+	return db.writeSessionBatchAtomic(ctx, writes, nil, beforeCommit...)
+}
+
+func (db *DB) writeSessionBatchAtomic(ctx context.Context, writes []SessionBatchWrite,
+	prepare func(context.Context, *sql.Tx) ([]SessionBatchWrite, error),
+	beforeCommit ...func() error,
+) (SessionBatchResult, error) {
 	var result SessionBatchResult
 	if err := db.requireWritable(); err != nil {
 		return result, err
@@ -357,6 +365,12 @@ func (db *DB) WriteSessionBatchAtomic(ctx context.Context,
 		return result, fmt.Errorf("beginning batch tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+	if prepare != nil {
+		writes, err = prepare(ctx, tx)
+		if err != nil {
+			return result, err
+		}
+	}
 	var pendingRecallRevocations recallEvidenceRevocationEvents
 	var writtenUsageIDs []string
 

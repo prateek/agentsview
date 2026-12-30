@@ -16,6 +16,7 @@ import (
 
 	"go.kenn.io/agentsview/internal/rawcheckpoint"
 	"go.kenn.io/agentsview/internal/rawclient"
+	"go.kenn.io/agentsview/internal/rawsync"
 	"go.kenn.io/agentsview/internal/rawupload"
 )
 
@@ -252,6 +253,9 @@ var classifiedErrors = []struct {
 	{rawcheckpoint.ErrDestinationUnknown, "checkpoint has uploads with no recorded destination"},
 	{rawcheckpoint.ErrSpoolMismatch, "checkpoint spool does not match"},
 	{rawcheckpoint.ErrHeadConflict, "source head conflict"},
+	{rawsync.ErrParentConflict, "archive parent changed, reconcile history before retrying"},
+	{rawsync.ErrCatalogFull, "archive catalog full, rotate to a new bucket and data directory"},
+	{rawupload.ErrAuthorization, "destination access denied, check permissions and restart with valid credentials"},
 	{rawupload.ErrPermanentFailure, "upload permanently rejected by server"},
 	{ErrFullSyncIncomplete, "full audit incomplete"},
 	{context.DeadlineExceeded, "request timed out"},
@@ -275,6 +279,12 @@ func ClassifyError(err error) string {
 			return fmt.Sprintf("HTTP %d (%s)", apiErr.Status, code)
 		}
 		return fmt.Sprintf("HTTP %d", apiErr.Status)
+	}
+	if response, ok := errors.AsType[interface {
+		error
+		HTTPStatusCode() int
+	}](err); ok && response.HTTPStatusCode() >= 500 && response.HTTPStatusCode() < 600 {
+		return fmt.Sprintf("destination unavailable (HTTP %d)", response.HTTPStatusCode())
 	}
 	if urlErr, ok := errors.AsType[*url.Error](err); ok {
 		if inner := ClassifyError(urlErr.Err); inner != "" {

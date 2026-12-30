@@ -36,25 +36,16 @@ type nativeRoot struct {
 	path     string
 }
 
-// Select resolves the whole dependency graph. Even unacknowledged files
-// may pin an archived source. Run separately verifies remote and local bytes.
-func Select(ctx context.Context, appCfg config.Config, selected []parser.Provider, checkpointPath, deviceID string, revisions []raws3.Revision) ([]Candidate, error) {
-	if len(selected) == 0 {
-		return nil, errors.New("select a native provider")
-	}
-	for _, p := range selected {
-		switch p.Definition().Type {
-		case parser.AgentClaude, parser.AgentCodex:
-		default:
-			return nil, errors.New("native eviction supports only Claude and Codex")
-		}
-	}
+// Selector belongs to one preview or locked apply. Roots and archive heads
+// are fixed for the run. Eligibility and dependencies are checked before each move.
+type Selector struct {
+	checkpoint *rawcheckpoint.Store
+	roots      map[nativeRoot]string
+	latest     map[rawcheckpoint.SourceIdentity]raws3.Revision
+	lineage    lineageCache
+}
 
-	checkpoint, err := rawcheckpoint.OpenReadOnly(ctx, checkpointPath)
-	if err != nil {
-		return nil, errors.New("native eviction requires the original writer checkpoint")
-	}
-	defer checkpoint.Close()
+func NewSelector(ctx context.Context, checkpoint *rawcheckpoint.Store, deviceID string, revisions []raws3.Revision) (*Selector, error) {
 	evidence, err := checkpoint.ArchiveEvidence(ctx)
 	if err != nil || deviceID == "" || evidence.DeviceID != deviceID {
 		return nil, errors.New("cannot verify the original archive writer")
@@ -74,6 +65,23 @@ func Select(ctx context.Context, appCfg config.Config, selected []parser.Provide
 			return nil, errors.New("ambiguous latest archive revision")
 		}
 		latest[key] = rev
+	}
+
+	return &Selector{checkpoint: checkpoint, roots: roots, latest: latest, lineage: make(lineageCache)}, nil
+}
+
+// Select resolves the whole dependency graph. A recheck for one target still
+// includes every unacknowledged or recently created file that could pin it.
+func (s *Selector) Select(ctx context.Context, appCfg config.Config, selected []parser.Provider, target string) ([]Candidate, error) {
+	if len(selected) == 0 {
+		return nil, errors.New("select a native provider")
+	}
+	for _, p := range selected {
+		switch p.Definition().Type {
+		case parser.AgentClaude, parser.AgentCodex:
+		default:
+			return nil, errors.New("native eviction supports only Claude and Codex")
+		}
 	}
 
 	uses := make(map[string]int)
@@ -97,7 +105,7 @@ func Select(ctx context.Context, appCfg config.Config, selected []parser.Provide
 			if err != nil {
 				return nil, errors.New("native source changed during discovery")
 			}
-			lineage, err := inspectLineage(ctx, src.Provider, path)
+			lineage, err := s.lineage.inspect(ctx, src.Provider, path)
 			if err != nil {
 				return nil, errors.Join(ctx.Err(), errors.New("cannot verify native session lineage"))
 			}
@@ -109,10 +117,13 @@ func Select(ctx context.Context, appCfg config.Config, selected []parser.Provide
 			if lineage.RootUUID != "" {
 				claudeRoots[lineage.RootUUID]++
 			}
-			rootID := roots[nativeRoot{src.Provider, plan.ConfiguredRoot}]
+			if target != "" && path != target {
+				continue
+			}
+			rootID := s.roots[nativeRoot{src.Provider, plan.ConfiguredRoot}]
 			key := rawcheckpoint.SourceIdentity{Provider: src.Provider, ConfiguredRootID: rootID, SourceKey: plan.SourceKey}
-			candidate := Candidate{Path: path, Revision: latest[key], session: session, rootUUID: lineage.RootUUID}
-			candidate.Reason, err = nativeBlocker(ctx, appCfg, checkpoint, key, src, plan, candidate)
+			candidate := Candidate{Path: path, Revision: s.latest[key], session: session, rootUUID: lineage.RootUUID}
+			candidate.Reason, err = nativeBlocker(ctx, appCfg, s.checkpoint, key, src, plan, candidate)
 			if err != nil {
 				return nil, err
 			}
@@ -186,6 +197,35 @@ func nativeBlocker(ctx context.Context, cfg config.Config, checkpoint *rawcheckp
 		return "unacknowledged or superseded capture", nil
 	}
 	return "", nil
+}
+
+type lineageCache map[string]*cachedLineage
+
+type cachedLineage struct {
+	provider parser.AgentType
+	stamp    lineageStamp
+	info     parser.NativeEvictionInfo
+}
+
+// Only reuse the parse when we can identify the exact local files, including
+// an optional compressed sibling. This never substitutes for remote recovery
+// or byte verification before and after detaching a file.
+func (cache lineageCache) inspect(ctx context.Context, agent parser.AgentType, path string) (parser.NativeEvictionInfo, error) {
+	sibling := agent == parser.AgentCodex && strings.HasSuffix(path, ".jsonl")
+	before, reliable := stampLineage(ctx, path, sibling)
+	if old := cache[path]; reliable && old != nil && old.provider == agent && old.stamp == before {
+		return old.info, nil
+	}
+	delete(cache, path)
+	info, err := inspectLineage(ctx, agent, path)
+	if err != nil || !reliable {
+		return info, err
+	}
+	if after, ok := stampLineage(ctx, path, sibling); !ok || before != after {
+		return parser.NativeEvictionInfo{}, errors.New("source changed while reading native lineage")
+	}
+	cache[path] = &cachedLineage{provider: agent, stamp: before, info: info}
+	return info, nil
 }
 
 // Raw discovery prefers the plain rollout while Codex compresses or resumes

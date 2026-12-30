@@ -34,7 +34,7 @@ const (
 	StatusCaptured  Status = "captured"
 	StatusUnchanged Status = "unchanged"
 	StatusDegraded  Status = "degraded"
-	// StatusRejected means the source or manifest was too large, or SQLite was damaged.
+	// StatusRejected is a durable, source-specific coverage failure.
 	StatusRejected Status = "rejected"
 )
 
@@ -71,9 +71,10 @@ type captureAssessment struct {
 
 // Result identifies the durable source generation created by Capture.
 type Result struct {
-	Status    Status
-	CaptureID string
-	Source    rawcheckpoint.SourceIdentity
+	RejectedBecause rawcheckpoint.CaptureRejection
+	Status          Status
+	CaptureID       string
+	Source          rawcheckpoint.SourceIdentity
 }
 
 type capturePhase uint8
@@ -88,6 +89,9 @@ type Capturer struct {
 	// MaxSourceBytes limits the total restored bytes per generation, including
 	// reused prefixes and companion files. Zero imposes no aggregate limit.
 	MaxSourceBytes int64
+	// Authorize sees the exact captured bytes before any durable binding.
+	// Callers may inspect the files only for the duration of this call.
+	Authorize      func(context.Context, rawsync.Manifest, *CapturedFiles) error
 	store          *rawcheckpoint.Store
 	files          fileOperations
 	manifestLimits rawsync.ManifestLimits
@@ -151,6 +155,11 @@ func (c *Capturer) capture(ctx context.Context, provider parser.Provider, source
 		ConfiguredRootID: root.ID,
 		SourceKey:        plan.SourceKey,
 	}
+	defer func() {
+		if result.Status == StatusRejected {
+			resultErr = errors.Join(resultErr, c.store.RecordCaptureRejection(ctx, identity, result.RejectedBecause))
+		}
+	}()
 	if runID != "" {
 		member, found, err := c.store.BackfillSource(ctx, runID, identity)
 		if err != nil {
@@ -389,6 +398,11 @@ func (c *Capturer) capture(ctx context.Context, provider parser.Provider, source
 		if err := verifyOriginal(); err != nil {
 			return Result{}, err
 		}
+		if c.Authorize != nil {
+			if err := c.authorize(ctx, identity, base.CaptureID, c.storeNow(), assessment.entries, observed); err != nil {
+				return rejectPolicy(ctx, identity, err)
+			}
+		}
 		var publishErr error
 		if runID == "" {
 			publishErr = c.store.CompleteUnchangedCapture(ctx, reservation.ID, identity, base.CaptureID, base.ObservationRevision)
@@ -493,6 +507,11 @@ func (c *Capturer) capture(ctx context.Context, provider parser.Provider, source
 	}
 	if err := c.validateForUpload(identity, captureID, capturedAt, entries); err != nil {
 		return rejectOversizedManifest(identity, err)
+	}
+	if c.Authorize != nil {
+		if err := c.authorize(ctx, identity, captureID, capturedAt, entries, observed); err != nil {
+			return rejectPolicy(ctx, identity, err)
+		}
 	}
 	predecessor := ""
 	if hasBase {
@@ -823,6 +842,10 @@ func (c *Capturer) validateForUpload(
 	capturedAt time.Time,
 	entries []rawcheckpoint.CapturedEntry,
 ) error {
+	return rawsync.ValidateManifestForUpload(captureManifest(identity, captureID, capturedAt, entries), c.manifestLimits)
+}
+
+func captureManifest(identity rawcheckpoint.SourceIdentity, captureID string, capturedAt time.Time, entries []rawcheckpoint.CapturedEntry) rawsync.Manifest {
 	manifestEntries := make([]rawsync.Entry, 0, len(entries))
 	for _, entry := range entries {
 		manifestEntries = append(manifestEntries, rawsync.Entry{
@@ -831,7 +854,7 @@ func (c *Capturer) validateForUpload(
 			Objects:   append([]rawsync.ObjectRef(nil), entry.Objects...),
 		})
 	}
-	return rawsync.ValidateManifestForUpload(rawsync.Manifest{
+	return rawsync.Manifest{
 		SchemaVersion:    rawsync.ManifestSchemaVersion,
 		Provider:         identity.Provider,
 		ConfiguredRootID: identity.ConfiguredRootID,
@@ -840,7 +863,7 @@ func (c *Capturer) validateForUpload(
 		CapturedAt:       capturedAt,
 		Kind:             rawsync.ManifestSnapshot,
 		Entries:          manifestEntries,
-	}, c.manifestLimits)
+	}
 }
 
 func sqliteCaptureError(identity rawcheckpoint.SourceIdentity, err error) (Result, error) {
@@ -848,13 +871,13 @@ func sqliteCaptureError(identity rawcheckpoint.SourceIdentity, err error) (Resul
 		return Result{}, err
 	}
 	log.Printf("raw capture rejected damaged SQLite source %q: %v", identity.SourceKey, err)
-	return Result{Status: StatusRejected, Source: identity}, nil
+	return Result{Status: StatusRejected, Source: identity, RejectedBecause: rawcheckpoint.RejectSQLite}, nil
 }
 
 func (c *Capturer) rejectOversizedSource(identity rawcheckpoint.SourceIdentity) Result {
 	log.Printf("raw capture rejected %s source: total file size exceeds the destination limit of %d bytes",
 		identity.Provider, c.MaxSourceBytes)
-	return Result{Status: StatusRejected, Source: identity}
+	return Result{Status: StatusRejected, Source: identity, RejectedBecause: rawcheckpoint.RejectSourceSize}
 }
 
 // rejectOversizedManifest turns the shared validator's canonical manifest
@@ -873,7 +896,7 @@ func rejectOversizedManifest(
 			"(paths and object references), so it is not uploaded until it has fewer entries or shorter paths",
 		identity.Provider, identity.SourceKey, err,
 	)
-	return Result{Status: StatusRejected, Source: identity}, nil
+	return Result{Status: StatusRejected, Source: identity, RejectedBecause: rawcheckpoint.RejectManifestSize}, nil
 }
 
 func (c *Capturer) storeNow() time.Time {

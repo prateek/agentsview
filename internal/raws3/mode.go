@@ -12,9 +12,9 @@ import (
 	"go.kenn.io/kit/objectstore"
 )
 
-// Native publication and both archive layouts share one create-only marker at the bucket root. Readers
-// check it without writing. Competing first writers must agree on its bytes
-// before either can publish even a single payload.
+// Both archive layouts and legacy native uploads use this create-only marker.
+// Readers check it without writing. Competing first writers must agree on
+// its bytes before either can publish a payload.
 const modeKey = s3layout.ModeKey
 
 var errArchiveMode = errors.New("S3 archive mode or writer mismatch: check the bucket and AGENTSVIEW_S3_KEY_FILE")

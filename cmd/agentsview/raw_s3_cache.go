@@ -2,14 +2,13 @@ package main
 
 import (
 	"context"
-	"encoding/json/v2"
 	"errors"
-	"fmt"
 	"os"
 	"time"
 
 	"github.com/spf13/cobra"
 	"go.kenn.io/agentsview/internal/raws3"
+	"go.kenn.io/kit/objectstore/s3"
 )
 
 func newRawS3Cache(evict bool) *cobra.Command {
@@ -41,7 +40,8 @@ func newRawS3Cache(evict bool) *cobra.Command {
 		if cmd.Flags().Changed("manifest") && manifest == "" {
 			return errors.New("--manifest cannot be empty")
 		}
-		ctx := cmd.Context()
+		ctx, stop := rawS3Context(cmd.Context())
+		defer stop()
 		open := openRawS3
 		if evict {
 			open = openRawS3Verifier
@@ -66,27 +66,18 @@ func printCacheResults(cmd *cobra.Command, results []raws3.CacheResult, runErr e
 	if len(results) == 0 && runErr != nil {
 		return runErr
 	}
-	data, err := json.Marshal(results)
-	if err != nil {
-		return errors.Join(runErr, err)
-	}
-	_, err = fmt.Fprintln(cmd.OutOrStdout(), string(data))
-	return errors.Join(runErr, err)
+	return errors.Join(runErr, writeArchiveJSON(cmd.OutOrStdout(), results))
 }
 
 func openRawS3Verifier(ctx context.Context, bucket string, insecure bool) (*raws3.Store, string, error) {
-	id := os.Getenv("AGENTSVIEW_S3_VERIFY_ACCESS_KEY_ID")
-	secret := os.Getenv("AGENTSVIEW_S3_VERIFY_SECRET_ACCESS_KEY")
-	token := os.Getenv("AGENTSVIEW_S3_VERIFY_SESSION_TOKEN")
-	if id == "" || secret == "" || id == os.Getenv("AWS_ACCESS_KEY_ID") {
+	access := rawS3AccessFromEnv("AGENTSVIEW_S3_VERIFY_")
+	if access.id == "" || access.secret == "" || access.id == os.Getenv("AWS_ACCESS_KEY_ID") {
 		return nil, "", errors.New("set distinct AGENTSVIEW_S3_VERIFY_ACCESS_KEY_ID and AGENTSVIEW_S3_VERIFY_SECRET_ACCESS_KEY for a read-only verifier")
 	}
-	store, dest, err := openRawS3WithAccess(ctx, bucket, insecure, id, secret, token)
-	if err != nil {
-		return nil, "", err
-	}
-	if rawS3EncryptionRequested() && !store.ReadOnly() {
-		return nil, "", errors.New("encrypted eviction requires a reader or recovery key")
-	}
-	return store, dest, nil
+	return access.connect(ctx, bucket, insecure, rawS3ReadOnly)
+}
+
+func rawS3ReadOnly(ctx context.Context, cfg s3.Config, keyPath, checkpoint string) (*raws3.Store, error) {
+	store, _, err := raws3.OpenReader(ctx, cfg, keyPath, checkpoint)
+	return store, err
 }

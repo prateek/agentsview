@@ -2,15 +2,14 @@ package raws3
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
-	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 
-	"go.kenn.io/agentsview/internal/ctxio"
+	"go.kenn.io/agentsview/internal/rawsync"
 	"go.kenn.io/kit/atomicfile"
 )
 
@@ -21,34 +20,43 @@ type cacheIdentity struct {
 }
 
 type copyInventory struct {
-	files   map[string]cacheIdentity
-	digests map[string][sha256.Size]byte
-	dirs    []string
-	bytes   int64
+	files map[string]cacheIdentity
+	dirs  []string
+	bytes int64
 }
 
-func (i copyInventory) matches(proof copyInventory, receipt cacheReceipt, partial bool) bool {
-	if !partial && (len(i.files) != len(proof.files) || !slices.Equal(i.dirs, proof.dirs)) {
-		return false
-	}
-	// During recovery, only a subset can be left. Never treat an unexpected
-	// path, replacement inode or edited companion as cleanup residue.
-	for _, name := range i.dirs {
-		if _, ok := slices.BinarySearch(proof.dirs, name); !ok {
-			return false
+// Every inventory, including a partly retired copy, is verified against
+// the same catalog entries. No local receipt can add a path or vouch for bytes.
+type cacheLayout struct {
+	files map[string]rawsync.Entry
+	dirs  map[string]bool
+}
+
+func layoutFor(m rawsync.Manifest) cacheLayout {
+	layout := cacheLayout{files: make(map[string]rawsync.Entry, len(m.Entries)), dirs: map[string]bool{".": true}}
+	for _, entry := range m.Entries {
+		name := path.Join(string(m.Provider), m.ConfiguredRootID, entry.Path)
+		layout.files[name] = entry
+		for dir := path.Dir(name); !layout.dirs[dir]; dir = path.Dir(dir) {
+			layout.dirs[dir] = true
 		}
 	}
+	return layout
+}
+
+func (i copyInventory) matches(receipt cacheReceipt, partial bool) bool {
+	if !partial && len(i.files) != len(receipt.Files) {
+		return false
+	}
 	for name, identity := range i.files {
-		orig, ok := receipt.Files[name]
-		digest, found := proof.digests[name]
-		if !ok || !found || orig != identity || digest != i.digests[name] {
+		if orig, ok := receipt.Files[name]; !ok || orig != identity {
 			return false
 		}
 	}
 	return true
 }
 
-func inspectCopy(ctx context.Context, path string, seal bool) (copyInventory, error) {
+func (l cacheLayout) inspect(ctx context.Context, path string, seal bool) (copyInventory, error) {
 	var inv copyInventory
 	root, err := openCopyRoot(ctx, path)
 	if err != nil {
@@ -56,7 +64,6 @@ func inspectCopy(ctx context.Context, path string, seal bool) (copyInventory, er
 	}
 	defer root.Close()
 	inv.files = make(map[string]cacheIdentity)
-	inv.digests = make(map[string][sha256.Size]byte)
 	err = fs.WalkDir(root.FS(), ".", func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -64,11 +71,12 @@ func inspectCopy(ctx context.Context, path string, seal bool) (copyInventory, er
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if entry.IsDir() {
+		if entry.IsDir() && l.dirs[name] {
 			inv.dirs = append(inv.dirs, name)
 			return nil
 		}
-		if !entry.Type().IsRegular() {
+		expected, ok := l.files[name]
+		if !ok || !entry.Type().IsRegular() || expected.Length > MaxObjectBytes-inv.bytes {
 			return errors.New("unsupported cache member")
 		}
 		f, err := root.Open(name)
@@ -90,18 +98,19 @@ func inspectCopy(ctx context.Context, path string, seal bool) (copyInventory, er
 		if err != nil {
 			return err
 		}
-		hash := sha256.New()
-		n, err := io.Copy(hash, io.LimitReader(ctxio.Reader{Context: ctx, Reader: f}, MaxObjectBytes-inv.bytes+1))
-		if err != nil {
+		info, err := f.Stat()
+		if err != nil || info.Size() != expected.Length {
+			return errors.New("cache file size differs from manifest")
+		}
+		if err := verifyEntryChunks(ctx, f, expected); err != nil {
 			return err
 		}
 		after, err := cacheFileID(f)
-		if err != nil || before != after || n > MaxObjectBytes-inv.bytes {
-			return errors.New("cache file changed or exceeds size limit")
+		if err != nil || before != after {
+			return errors.New("cache file changed during verification")
 		}
-		inv.bytes += n
+		inv.bytes += expected.Length
 		inv.files[name] = after
-		inv.digests[name] = [sha256.Size]byte(hash.Sum(nil))
 		return nil
 	})
 	slices.Sort(inv.dirs)
@@ -133,14 +142,7 @@ func (i copyInventory) remove(ctx context.Context, stage string) error {
 			return err
 		}
 	}
-	for _, name := range slices.Backward(i.dirs) {
-		if name != "." {
-			if err := root.Remove(name); err != nil {
-				return err
-			}
-		}
-	}
-	if err := os.Remove(stage); err != nil {
+	if err := removeCacheDirs(ctx, root, i.dirs); err != nil {
 		return err
 	}
 	return atomicfile.SyncDir(filepath.Dir(stage))

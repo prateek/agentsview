@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"go.kenn.io/agentsview/internal/db"
+	"go.kenn.io/agentsview/internal/service"
 )
 
 func TestLoadMaterializeSessionMissing(t *testing.T) {
@@ -40,6 +42,54 @@ func TestSessionMaterializeUsageOnly(t *testing.T) {
 	require.ErrorContains(t, err, "archive_content=usage")
 }
 
+func TestSessionMaterializeExpectedManifestSyntax(t *testing.T) {
+	dataDir, cwd := newAgentDataDir(t), t.TempDir()
+	full := strings.Repeat("a", 64)
+	for _, value := range []string{"", full[:63], full + "a", strings.ToUpper(full), full[:63] + "z", full + " "} {
+		_, err := executeCommand(newRootCommand(), "session", "materialize", "fixture", "--cwd", cwd, "--expected-manifest="+value)
+		require.ErrorContains(t, err, "--expected-manifest requires 64 lowercase hexadecimal characters", "value %q", value)
+	}
+	assertNoLocalSessionsDB(t, dataDir)
+}
+
+func TestSessionMaterializeExpectedManifest(t *testing.T) {
+	dataDir, cwd := newAgentDataDir(t), t.TempDir()
+	database, err := db.OpenIsolatedContext(t.Context(), sessionsDBPath(dataDir))
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, database.Close()) })
+	const id = "laptop~11111111-1111-4111-8111-111111111111"
+	source, displayed, current := strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("c", 64)
+	session := db.Session{
+		ID: id, Agent: "claude", Machine: "laptop", Project: "fixture", MessageCount: 2, UserMessageCount: 2,
+		FilePath: new(db.S3SessionPath("laptop", source, displayed)),
+	}
+	require.NoError(t, database.UpsertSession(t.Context(), session))
+	registerSQLiteDaemonRuntime(t, dataDir)
+	seedSearchMessage(t, dataDir, id, "needle")
+	output, err := executeCommand(newRootCommand(), "session", "search", "needle", "--json")
+	require.NoError(t, err)
+	page := decodeCLIJSON[service.ContentSearchResult](t, output)
+	require.Len(t, page.Matches, 1)
+	hit := page.Matches[0]
+	require.Equal(t, id, hit.SessionID)
+	require.Equal(t, displayed, hit.S3ManifestID)
+
+	session.FilePath = new(db.S3SessionPath("laptop", source, current))
+	require.NoError(t, database.UpsertSession(t.Context(), session))
+	for _, tc := range []struct{ expected, want string }{
+		{hit.S3ManifestID, "indexed S3 revision changed"},
+		{source, "indexed S3 revision changed"},
+		// An exact match still needs the configured reader. A missing reader
+		// must never fall back to another source with the same native ID.
+		{current, "S3 archive reader is no longer configured"},
+	} {
+		out, err := executeCommand(newRootCommand(), "session", "materialize", id, "--cwd", cwd, "--expected-manifest", tc.expected)
+		require.ErrorContains(t, err, tc.want)
+		assert.NotContains(t, out, "claude --resume")
+	}
+	assert.NoDirExists(t, filepath.Join(dataDir, "s3-materialized"))
+}
+
 func TestCodexMaterializeCommand(t *testing.T) {
 	dataDir := newAgentDataDir(t)
 	root, home, cwd := t.TempDir(), t.TempDir(), filepath.Join(t.TempDir(), "checkout space")
@@ -57,6 +107,9 @@ func TestCodexMaterializeCommand(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, database.UpsertSession(t.Context(), db.Session{ID: "codex:" + id, Agent: "codex", Machine: machine, Project: "fixture", FilePath: &name}))
 	require.NoError(t, database.Close())
+	_, err = executeCommand(newRootCommand(), "session", "materialize", "codex:"+id, "--cwd", cwd, "--expected-manifest", strings.Repeat("a", 64))
+	require.ErrorContains(t, err, "--expected-manifest requires a versioned S3 session")
+	assert.NoDirExists(t, filepath.Join(home, "sessions"))
 	output, err := executeCommand(newRootCommand(), "session", "materialize", "codex:"+id, "--cwd", cwd, "--json")
 	require.NoError(t, err, output)
 	var result struct {

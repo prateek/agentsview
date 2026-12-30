@@ -13,6 +13,18 @@ import (
 )
 
 func completionTarget(source Source, cfg config.Config) (string, error) {
+	return CompletionTarget(source.Root.Provider, source.ManifestID, cfg)
+}
+
+// SupportsProvider identifies sources the archive indexer can parse.
+// A raw archive can also contain supported backups without an indexer.
+func SupportsProvider(provider parser.AgentType) bool {
+	return provider == parser.AgentClaude || provider == parser.AgentCodex
+}
+
+// CompletionTarget invalidates a previously indexed revision when the parser
+// or receiving content policy changes, for both fixed and following sources.
+func CompletionTarget(provider, manifestID string, cfg config.Config) (string, error) {
 	content, err := config.ParseArchiveContent(string(cfg.ArchiveContent))
 	if err != nil {
 		return "", err
@@ -21,14 +33,14 @@ func completionTarget(source Source, cfg config.Config) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if source.Root.Provider != "claude" && source.Root.Provider != "codex" {
+	if !SupportsProvider(parser.AgentType(provider)) {
 		return "", errors.New("unsupported archive source provider")
 	}
 	type agentVersion struct {
 		Agent   parser.AgentType
 		Version int
 	}
-	agents := parser.ProviderStoredAgents(parser.AgentType(source.Root.Provider))
+	agents := parser.ProviderStoredAgents(parser.AgentType(provider))
 	slices.Sort(agents)
 	versions := make([]agentVersion, 0, len(agents))
 	for _, agent := range agents {
@@ -43,7 +55,7 @@ func completionTarget(source Source, cfg config.Config) (string, error) {
 		Content  config.ArchiveContent
 		Images   config.ToolResultImages
 		Blocked  []string
-	}{source.ManifestID, versions, content, images, blocked})
+	}{manifestID, versions, content, images, blocked})
 	if err != nil {
 		return "", err
 	}

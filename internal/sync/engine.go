@@ -15042,6 +15042,9 @@ func (e *Engine) syncSingleSessionContext(ctx context.Context, sessionID string,
 	if strings.HasPrefix(storedPath, "archive://") {
 		return errors.New("reparse attached archive sessions with agentsview source sync --full")
 	}
+	if strings.HasPrefix(storedPath, "s3-archive://") {
+		return fmt.Errorf("%w %s locally. Wait for the S3 reader or stop the daemon and run agentsview source raw s3-refresh", ErrRemoteSessionSync, sessionID)
+	}
 	if host, _ := parser.StripHostPrefix(sessionID); host != "" && !isS3SourcePath(storedPath) {
 		if storedPath == "" {
 			return fmt.Errorf("%w %s locally", ErrRemoteSessionSync, sessionID)

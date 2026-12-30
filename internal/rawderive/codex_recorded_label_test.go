@@ -15,7 +15,8 @@ import (
 func TestCodexRawReplay(t *testing.T) {
 	for _, layout := range []string{"recorded", "symlinked sessions", "overlapping roots", "path label outer first", "path label inner first", "unlabeled run home", "alias-homes label"} {
 		t.Run(layout, func(t *testing.T) {
-			base := t.TempDir()
+			base, err := filepath.EvalSymlinks(t.TempDir())
+			require.NoError(t, err)
 			const id = "019eb791-cf7d-75c1-8439-9ed74c122e04"
 			label := filepath.Join("team", "case")
 			if layout == "alias-homes label" {
@@ -103,7 +104,8 @@ func TestCodexRawReplay(t *testing.T) {
 }
 
 func TestCodexRawReplayMultipleHomeIndexes(t *testing.T) {
-	base := t.TempDir()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
 	const id = "019eb791-cf7d-75c1-8439-9ed74c122e04"
 	label := filepath.Join(base, "alias-homes", "case")
 	home := filepath.Join(label, ".codex-run-v1-test")

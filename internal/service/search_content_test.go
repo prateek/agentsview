@@ -114,13 +114,13 @@ func (f *fakeContentStore) SearchContent(
 func TestDirectSearchContentConceptsIntersectAndRankSessions(t *testing.T) {
 	store := &fakeContentStore{pagesByPattern: map[string]db.ContentSearchPage{
 		"auth model": {Matches: []db.ContentMatch{
-			{SessionID: "both", Ordinal: 4, OrdinalRange: [2]int{3, 5}, Snippet: "auth evidence", Score: new(0.7), TranscriptRevision: "rev-1"},
+			{SessionID: "both", Ordinal: 4, OrdinalRange: [2]int{3, 5}, Snippet: "auth evidence", Score: new(0.7), TranscriptRevision: "rev-1", S3ManifestID: "pin-1"},
 			{SessionID: "both", Ordinal: 8, OrdinalRange: [2]int{8, 9}, Snippet: "weaker auth", Score: new(0.4), TranscriptRevision: "rev-1"},
 			{SessionID: "auth-only", Ordinal: 2, OrdinalRange: [2]int{2, 2}, Snippet: "auth only", Score: new(0.95), TranscriptRevision: "rev-1"},
 			{SessionID: "tie", Ordinal: 1, OrdinalRange: [2]int{1, 2}, Snippet: "tie auth", Score: new(0.6), TranscriptRevision: "rev-1"},
 		}},
 		"retry policy": {Matches: []db.ContentMatch{
-			{SessionID: "both", Ordinal: 12, OrdinalRange: [2]int{11, 13}, Snippet: "retry evidence", Score: new(0.9), TranscriptRevision: "rev-2"},
+			{SessionID: "both", Ordinal: 12, OrdinalRange: [2]int{11, 13}, Snippet: "retry evidence", Score: new(0.9), TranscriptRevision: "rev-2", S3ManifestID: "pin-2"},
 			{SessionID: "tie", Ordinal: 6, OrdinalRange: [2]int{6, 7}, Snippet: "tie retry", Score: new(0.8), TranscriptRevision: "rev-1"},
 		}},
 	}}
@@ -140,16 +140,17 @@ func TestDirectSearchContentConceptsIntersectAndRankSessions(t *testing.T) {
 
 	both := res.Matches[0]
 	assert.Equal(t, "both", both.SessionID)
+	assert.Equal(t, "pin-1", both.S3ManifestID)
 	require.NotNil(t, both.Score)
 	assert.InDelta(t, 0.8, *both.Score, 0.0001)
 	require.Len(t, both.ConceptEvidence, 2)
 	assert.Equal(t, db.ConceptEvidence{
 		Concept: "auth model", Ordinal: 4, OrdinalRange: [2]int{3, 5},
-		Snippet: "auth evidence", Score: 0.7, TranscriptRevision: "rev-1",
+		Snippet: "auth evidence", Score: 0.7, TranscriptRevision: "rev-1", S3ManifestID: "pin-1",
 	}, both.ConceptEvidence[0])
 	assert.Equal(t, db.ConceptEvidence{
 		Concept: "retry policy", Ordinal: 12, OrdinalRange: [2]int{11, 13},
-		Snippet: "retry evidence", Score: 0.9, TranscriptRevision: "rev-2",
+		Snippet: "retry evidence", Score: 0.9, TranscriptRevision: "rev-2", S3ManifestID: "pin-2",
 	}, both.ConceptEvidence[1])
 
 	assert.Equal(t, "tie", res.Matches[1].SessionID)

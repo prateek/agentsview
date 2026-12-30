@@ -147,7 +147,7 @@ func (s *Store) BeginBackfill(ctx context.Context, spec BackfillRunSpec) (Backfi
 		var device, dest, stored string
 		err = conn.QueryRowContext(ctx, `SELECT device_id,destination,selection FROM backfill_runs WHERE run_id=?`, spec.RunID).Scan(&device, &dest, &stored)
 		if err == nil {
-			if device != spec.DeviceID || dest != spec.Destination || stored != string(selection) {
+			if device != spec.DeviceID || !sameDestination(dest, spec.Destination) || stored != string(selection) {
 				return ErrBackfillConflict
 			}
 			return nil
@@ -349,7 +349,8 @@ func (s *Store) RecordBackfillFailure(ctx context.Context, runID, class string) 
 
 func validBackfillFailure(class string) bool {
 	switch class {
-	case "", "discovery_incomplete", "source_changed", "unsupported", "capacity", "capture", "upload", "deferred", "rejected", "cancelled", "root_unavailable", "capture_lost":
+	case "", "discovery_incomplete", "source_changed", "unsupported", "capacity", "capture", "upload", "deferred", "rejected", "cancelled", "root_unavailable", "capture_lost",
+		string(GenerationFailureCatalogFull), string(GenerationFailureParentReceiptConflict), string(GenerationFailureAuthorization):
 		return true
 	}
 	return false
@@ -502,11 +503,48 @@ func (s *Store) BackfillRoots(ctx context.Context, runID string, provider parser
 	return roots, rows.Err()
 }
 
-// BackfillRejected reports whether a pending capture of the run, or one it
-// waits on, was permanently rejected by the server.
-func (s *Store) BackfillRejected(ctx context.Context, runID string) (bool, error) {
-	var blocked int
-	err := s.db.QueryRowContext(ctx, backfillPendingClosure+`SELECT count(*) FROM outbox_generations
- WHERE blocked = 1 AND capture_id IN (SELECT capture_id FROM backfill_pending)`, runID).Scan(&blocked)
-	return blocked > 0, err
+// BackfillBlocks describes the first obstruction of each pending source.
+// An unacknowledged predecessor can prevent a run member from uploading.
+type BackfillBlocks struct {
+	Rejected, ParentConflicts, CatalogFull, Authorization int64
+}
+
+func (s *Store) BackfillBlocks(ctx context.Context, runID string) (BackfillBlocks, error) {
+	var counts BackfillBlocks
+	err := s.db.QueryRowContext(ctx, backfillPendingClosure+`SELECT
+		count(*) FILTER (WHERE blocked = 1 AND error_class = ?),
+		count(*) FILTER (WHERE blocked = 1 AND error_class = ?),
+		count(*) FILTER (WHERE blocked = 1 AND error_class = ?),
+		count(*) FILTER (WHERE blocked = 0 AND error_class = ?)
+		FROM outbox_generations
+		WHERE capture_id IN (SELECT capture_id FROM backfill_pending)`,
+		runID, GenerationFailurePermanent, GenerationFailureParentReceiptConflict,
+		GenerationFailureCatalogFull, GenerationFailureAuthorization,
+	).Scan(&counts.Rejected, &counts.ParentConflicts, &counts.CatalogFull, &counts.Authorization)
+	return counts, err
+}
+
+// FreshBackfillReceipts counts run members acknowledged over the transport in
+// this attempt. The transport also commits predecessors outside the run.
+func (s *Store) FreshBackfillReceipts(ctx context.Context, runID string, committed map[string]struct{}) (int64, error) {
+	if len(committed) == 0 {
+		return 0, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT manifest_id FROM backfill_members
+		WHERE run_id=? AND status='acknowledged'`, runID)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var count int64
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return 0, err
+		}
+		if _, fresh := committed[id]; fresh {
+			count++
+		}
+	}
+	return count, rows.Err()
 }

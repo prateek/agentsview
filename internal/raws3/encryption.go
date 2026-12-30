@@ -134,6 +134,10 @@ func (s *Store) openMetadata(key string, src io.Reader, maxBytes int64) ([]byte,
 }
 
 func (s *Store) readMetadata(ctx context.Context, m objectstore.Metadata, maxBytes int64) ([]byte, error) {
+	return s.readWire(ctx, m, maxBytes, nil)
+}
+
+func (s *Store) readWire(ctx context.Context, m objectstore.Metadata, maxBytes int64, capture *bytes.Buffer) ([]byte, error) {
 	limit := maxBytes
 	if s.keys != nil {
 		limit += envelopeOverhead
@@ -146,7 +150,12 @@ func (s *Store) readMetadata(ctx context.Context, m objectstore.Metadata, maxByt
 		return nil, err
 	}
 	wire := &io.LimitedReader{R: body, N: m.Size + 1}
-	data, err := s.openMetadata(m.Key, wire, maxBytes)
+	var reader io.Reader = wire
+	if capture != nil {
+		capture.Grow(int(m.Size))
+		reader = io.TeeReader(wire, capture)
+	}
+	data, err := s.openMetadata(m.Key, reader, maxBytes)
 	if err = errors.Join(err, body.Close()); err != nil {
 		return nil, err
 	}
@@ -156,24 +165,24 @@ func (s *Store) readMetadata(ctx context.Context, m objectstore.Metadata, maxByt
 	return data, nil
 }
 
-func (s *Store) writeMetadata(ctx context.Context, key string, data []byte, size *catalogSize) error {
+func (s *Store) writeMetadata(ctx context.Context, key string, data []byte, size *catalogSize) (objectstore.Metadata, error) {
 	wire, err := s.sealMetadata(key, data)
 	if err != nil {
-		return err
+		return objectstore.Metadata{}, err
 	}
 	// Count the actual encoded record, including age and signature overhead.
 	if err := size.add(int64(len(wire))); err != nil {
-		return err
+		return objectstore.Metadata{}, err
 	}
-	_, err = s.objects.Publish(ctx, key, bytes.NewReader(wire), int64(len(wire)), sha256.Sum256(wire))
+	receipt, err := s.objects.Publish(ctx, key, bytes.NewReader(wire), int64(len(wire)), sha256.Sum256(wire))
 	if err != nil && s.keys != nil {
 		m, inspectErr := s.objects.Inspect(ctx, key)
 		if inspectErr == nil {
 			stored, readErr := s.readMetadata(ctx, m, int64(len(data)))
 			if readErr == nil && bytes.Equal(stored, data) {
-				return nil
+				return m, nil
 			}
 		}
 	}
-	return err
+	return receipt.Object, err
 }

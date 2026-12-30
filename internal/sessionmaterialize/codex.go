@@ -588,9 +588,6 @@ func codexArchived(root, relative string) bool {
 }
 
 func installCodex(ctx context.Context, cwd, source, thread string, pages []codexPage) (Result, error) {
-	if len(pages) == 0 {
-		return Result{}, errors.New("native Codex lineage is unavailable")
-	}
 	root, err := capture.ProducerRoot(capture.ProviderCodex, "")
 	if err != nil {
 		return Result{}, err
@@ -601,6 +598,13 @@ func installCodex(ctx context.Context, cwd, source, thread string, pages []codex
 	var home string
 	if os.Getenv("CODEX_HOME") != "" {
 		home = filepath.Dir(root)
+	}
+	return installCodexAt(ctx, cwd, source, thread, pages, root, home, false)
+}
+
+func installCodexAt(ctx context.Context, cwd, source, thread string, pages []codexPage, root, home string, pinThread bool) (Result, error) {
+	if len(pages) == 0 {
+		return Result{}, errors.New("native Codex lineage is unavailable")
 	}
 	command := codexResumeCommand(thread, cwd, home, runtime.GOOS == "windows")
 	files := make([]installFile, 0, len(pages))
@@ -652,6 +656,13 @@ func installCodex(ctx context.Context, cwd, source, thread string, pages []codex
 			key := parser.CodexSessionUUIDFromFilename(entry.Name())
 			keyThread := parser.CodexThreadIDFromSessionKey(key)
 			rollout := strings.TrimPrefix(key, keyThread+"_")
+			// Codex resumes by thread. A local revert can add another page
+			// without touching any bytes of the pinned revision.
+			if pinThread && keyThread == thread && !slices.ContainsFunc(pages, func(page codexPage) bool {
+				return page.thread == thread && page.rollout == rollout
+			}) {
+				return fmt.Errorf("%w: another page of this Codex thread is present in the pinned home", errDestinationDiffers)
+			}
 			for i, page := range pages {
 				if key == "" || rollout != page.rollout {
 					continue

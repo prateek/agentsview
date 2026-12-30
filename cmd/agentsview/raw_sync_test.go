@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/parser"
+	"go.kenn.io/agentsview/internal/rawselection"
 	syncpkg "go.kenn.io/agentsview/internal/sync"
 )
 
@@ -256,14 +257,14 @@ func TestRefreshRawSyncRootsKeepsStillMissingRoot(t *testing.T) {
 func TestRawSyncProvidersExcludeS3Roots(t *testing.T) {
 	t.Parallel()
 	localRoot := t.TempDir()
-	assert.Equal(t, []string{localRoot}, rawSyncFilesystemRoots([]string{
+	assert.Equal(t, []string{localRoot}, rawselection.FilesystemRoots([]string{
 		"", localRoot, "s3://example-bucket/raw/claude",
 	}))
 	cfg := config.Config{AgentDirs: map[parser.AgentType][]string{
 		parser.AgentClaude: {localRoot, "s3://example-bucket/raw/claude"},
 	}}
 
-	providers, roots, err := rawSyncProvidersAndRoots(t.Context(), cfg)
+	providers, roots, err := rawselection.Watch(t.Context(), cfg)
 
 	require.NoError(t, err)
 	require.Len(t, providers, 1)
@@ -284,7 +285,7 @@ func TestRawSyncProvidersNormalizeRelativeRootsForCapture(t *testing.T) {
 		parser.AgentClaude: {relativeRoot},
 	}}
 
-	providers, roots, err := rawSyncProvidersAndRoots(t.Context(), cfg)
+	providers, roots, err := rawselection.Watch(t.Context(), cfg)
 	require.NoError(t, err)
 	require.Len(t, providers, 1)
 	require.Len(t, roots, 1)
@@ -325,7 +326,7 @@ func TestRawSyncProvidersWatchAliasHomeIndexes(t *testing.T) {
 		},
 	}
 
-	_, roots, err := rawSyncProvidersAndRoots(t.Context(), cfg)
+	_, roots, err := rawselection.Watch(t.Context(), cfg)
 	require.NoError(t, err)
 
 	paths := make([]string, 0, len(roots))

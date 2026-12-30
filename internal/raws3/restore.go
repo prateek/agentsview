@@ -54,17 +54,18 @@ func (s *Store) restoreRevisions(ctx context.Context, dest string, selected []Re
 	if _, err := os.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
 		return report, errors.New("restore requires a fresh destination")
 	}
-	parent := filepath.Dir(dest)
-	tmp, err := os.MkdirTemp(parent, ".agentsview-s3-")
-	if err != nil {
-		return report, err
-	}
-	defer os.RemoveAll(tmp)
-	stage := filepath.Join(tmp, "tree")
-	if err = os.Mkdir(stage, 0o700); err != nil {
-		return report, err
-	}
-	materializer := rawderive.Materializer{Store: s, BaseDir: tmp, MaxTotalBytes: MaxObjectBytes}
+	err := publishDirectory(ctx, dest, func(stage string) error {
+		var err error
+		report, err = s.stageRevisions(ctx, stage, selected)
+		return err
+	})
+	report.Verified = err == nil
+	return report, err
+}
+
+func (s *Store) stageRevisions(ctx context.Context, stage string, selected []Revision) (Report, error) {
+	var report Report
+	materializer := rawderive.Materializer{Store: s, BaseDir: filepath.Dir(stage), MaxTotalBytes: MaxObjectBytes, SyncFiles: true}
 	seen := make(map[string]rawsync.Entry)
 	for _, r := range selected {
 		if err := ctx.Err(); err != nil {
@@ -89,15 +90,35 @@ func (s *Store) restoreRevisions(ctx context.Context, dest string, selected []Re
 			return report, fmt.Errorf("staging restore: %w", err)
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		return report, err
-	}
-	if err := atomicfile.RenameNoReplace(stage, dest); err != nil {
-		return report, err
-	}
 	report.Files = len(seen)
-	report.Verified = true
-	return report, nil
+	return report, syncRestoreDirs(ctx, stage, atomicfile.SyncDir)
+}
+
+func syncRestoreDirs(ctx context.Context, stage string, syncDir func(string) error) error {
+	// The files are already synced. Persist their hard links before the
+	// directory entries that make each subtree reachable.
+	var dirs []string
+	err := filepath.WalkDir(stage, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			dirs = append(dirs, path)
+		}
+		return ctx.Err()
+	})
+	if err != nil {
+		return err
+	}
+	for _, dir := range slices.Backward(dirs) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := syncDir(dir); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Link only declared files. The materializer may also create temporary SQLite
@@ -133,9 +154,8 @@ func stageFiles(ctx context.Context, tree *rawderive.Materialization, dest strin
 // retains separate chunks. Check the staged bytes against the new boundaries
 // without downloading the objects again.
 func checkCompanion(ctx context.Context, path string, prior, entry rawsync.Entry) error {
-	conflict := errors.New("conflicting shared S3 restore entries")
 	if prior.Length != entry.Length {
-		return conflict
+		return errors.New("conflicting shared S3 restore entries")
 	}
 	if slices.Equal(prior.Objects, entry.Objects) {
 		return nil
@@ -145,14 +165,20 @@ func checkCompanion(ctx context.Context, path string, prior, entry rawsync.Entry
 		return err
 	}
 	defer f.Close()
-	reader := ctxio.Reader{Context: ctx, Reader: f}
+	return verifyEntryChunks(ctx, f, entry)
+}
+
+// A file can span several archived objects. Match their individual boundaries
+// rather than comparing a whole-file digest with a single object reference.
+func verifyEntryChunks(ctx context.Context, r io.Reader, entry rawsync.Entry) error {
+	reader := ctxio.Reader{Context: ctx, Reader: r}
 	for _, ref := range entry.Objects {
 		digest := sha256.New()
 		if _, err := io.CopyN(digest, reader, ref.Length); err != nil {
 			return err
 		}
 		if hex.EncodeToString(digest.Sum(nil)) != ref.SHA256 {
-			return conflict
+			return errors.New("conflicting shared S3 restore entries")
 		}
 	}
 	return nil
@@ -170,11 +196,11 @@ func (s *Store) RestoreCurrent(ctx context.Context, dest string, rev Revision) (
 	if err != nil {
 		return Report{}, err
 	}
-	history, err := s.decodeHistory(ctx, rows, prefix)
+	history, err := s.decodeHistory(ctx, rows, prefix, nil)
 	if err != nil {
 		return Report{}, err
 	}
-	if len(history) == 0 || history[len(history)-1].ID != rev.ID {
+	if len(history) == 0 || history[len(history)-1].ID != rev.ID || history[len(history)-1].Generation != rev.Generation {
 		return Report{}, errors.New("archive head changed")
 	}
 	return s.restoreRevisions(ctx, dest, history[len(history)-1:])

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 
 	"go.kenn.io/agentsview/internal/parser"
+	"go.kenn.io/agentsview/internal/rawselection"
 	"golang.org/x/sys/unix"
 )
 
@@ -15,11 +16,11 @@ var errAPFSSnapshot = errors.New("strict capture requires all selected roots and
 
 // The caller compares mount identities before and after capture. The mount
 // name is local and must stay out of the snapshot record and diagnostics.
-func validateAPFSSnapshot(ctx context.Context, selected []rawSyncBackfillProvider) (string, error) {
+func validateAPFSSnapshot(ctx context.Context, selected []rawselection.BackfillProvider) (string, error) {
 	return checkAPFSInputs(ctx, selected, unix.Statfs)
 }
 
-func checkAPFSInputs(ctx context.Context, selected []rawSyncBackfillProvider, statfs func(string, *unix.Statfs_t) error) (string, error) {
+func checkAPFSInputs(ctx context.Context, selected []rawselection.BackfillProvider, statfs func(string, *unix.Statfs_t) error) (string, error) {
 	var mount string
 	check := func(path string) error {
 		if err := ctx.Err(); err != nil {

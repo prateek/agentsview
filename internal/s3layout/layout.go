@@ -1,4 +1,4 @@
-// Package s3layout defines the bucket reservation shared by native and raw writers.
+// Package s3layout defines the bucket marker used by raw archives and legacy native uploads.
 package s3layout
 
 const (

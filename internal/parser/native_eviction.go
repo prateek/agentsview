@@ -55,8 +55,8 @@ func InspectNativeEviction(ctx context.Context, agent AgentType, path string) (N
 	return InspectNativeTranscript(ctx, agent, path, f)
 }
 
-// InspectNativeTranscript checks the exact bytes selected by a caller for
-// publication or local deletion. It never follows a path from the transcript.
+// InspectNativeTranscript checks the supplied bytes for local deletion.
+// It never follows a path from the transcript.
 func InspectNativeTranscript(ctx context.Context, agent AgentType, path string, r io.Reader) (NativeEvictionInfo, error) {
 	var n NativeEvictionInfo
 	switch agent {

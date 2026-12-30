@@ -91,6 +91,23 @@ func (r archiveSourcePushReplica) NewPusher(_ context.Context, _ storage.Replica
 	return r.probe, nil
 }
 
+func daemonArchivePushRequest(t *testing.T, srv *server.Server, name string, full bool) *httptest.ResponseRecorder {
+	t.Helper()
+	scheme := "postgres"
+	if name == "clickhouse" {
+		scheme = "clickhouse"
+	}
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/push/"+name,
+		strings.NewReader(fmt.Sprintf(`{"full":%t,"replica":{"url":"%s://localhost/test","machine_name":"receiver"}}`, full, scheme)))
+	req.Host = "127.0.0.1:0"
+	req.RemoteAddr = "127.0.0.1:1234"
+	req.Header.Set("Origin", "http://127.0.0.1:0")
+	req.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(response, req)
+	return response
+}
+
 func TestArchiveSourceDaemonPushDrainsBeforeCopy(t *testing.T) {
 	source := archiveSourceCommandFixture(t)
 	for _, name := range []string{"pg", "clickhouse"} {
@@ -143,18 +160,7 @@ func TestArchiveSourceDaemonPushDrainsBeforeCopy(t *testing.T) {
 					}
 					srv := server.New(cfg, database, engine, opts...)
 					t.Cleanup(func() { require.NoError(t, srv.Shutdown(context.WithoutCancel(t.Context()))) })
-					scheme := "postgres"
-					if name == "clickhouse" {
-						scheme = "clickhouse"
-					}
-					req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/push/"+name,
-						strings.NewReader(fmt.Sprintf(`{"full":%t,"replica":{"url":"%s://localhost/test","machine_name":"receiver"}}`, mode == "full-runner", scheme)))
-					req.Host = "127.0.0.1:0"
-					req.RemoteAddr = "127.0.0.1:1234"
-					req.Header.Set("Origin", "http://127.0.0.1:0")
-					req.Header.Set("Content-Type", "application/json")
-					response := httptest.NewRecorder()
-					srv.Handler().ServeHTTP(response, req)
+					response := daemonArchivePushRequest(t, srv, name, mode == "full-runner")
 					require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 					messages := receiveArchiveTest(t, probe.seen)
 					require.Len(t, messages, 1, "the first push must include pending attached history")
@@ -405,4 +411,46 @@ func TestArchiveSourcePushWatchPublishesWritesBeforeLinkFailure(t *testing.T) {
 	lane.syncAll(t.Context())
 	require.NoError(t, backend.database.Reader().QueryRow(t.Context(), `SELECT pending_count FROM archive_attachments`).Scan(&pending))
 	assert.Zero(t, pending, "the next periodic sync must complete the pending source")
+}
+
+func TestS3ReaderPreventsReplicaPush(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"configured", "removed"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			backend := testLocalArchiveWriteBackend(t)
+			backend.appCfg.Host = "127.0.0.1"
+			backend.appCfg.NoSync = true
+			if mode == "configured" {
+				backend.appCfg.S3Readers = []config.S3Reader{{Name: "laptop"}}
+			} else {
+				source, manifest := strings.Repeat("a", 64), strings.Repeat("b", 64)
+				_, err := backend.database.ObserveS3Catalog(t.Context(), "laptop", strings.Repeat("f", 64),
+					map[string]db.S3Head{source: {ID: manifest, Generation: 1}},
+					map[string]db.S3Position{manifest: {Source: source, Generation: 1}})
+				require.NoError(t, err)
+			}
+
+			probe := &archiveSourcePushProbe{seen: make(chan []db.Message, 1)}
+			pg := archiveSourcePushReplica{Replica: postgres.Backend{}, probe: probe}
+			ch := archiveSourcePushReplica{Replica: clickhouse.Backend{}, probe: probe}
+			srv := server.New(backend.appCfg, backend.database, nil,
+				server.WithBaseContext(t.Context()), server.WithReplicas(pg, ch))
+			t.Cleanup(func() { require.NoError(t, srv.Shutdown(context.WithoutCancel(t.Context()))) })
+			for _, replica := range []archiveSourcePushReplica{pg, ch} {
+				_, err := backend.ReplicaPush(t.Context(), replica, storage.ConfiguredReplica{}, ReplicaPushConfig{}, nil, nil)
+				require.ErrorIs(t, err, archivepush.ErrS3Reader)
+
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				err = backend.ReplicaPushWatch(ctx, replica, storage.ConfiguredReplica{}, ReplicaPushConfig{}, nil, nil, time.Hour, time.Hour)
+				cancel()
+				require.ErrorIs(t, err, archivepush.ErrS3Reader)
+
+				response := daemonArchivePushRequest(t, srv, replica.Name(), false)
+				require.Equal(t, http.StatusForbidden, response.Code, response.Body.String())
+				assert.Contains(t, response.Body.String(), archivepush.ErrS3Reader.Error())
+				assert.Nil(t, probe.database, "a denied push must not open the replica")
+			}
+		})
+	}
 }

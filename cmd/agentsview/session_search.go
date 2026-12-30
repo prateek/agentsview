@@ -50,6 +50,7 @@ func newSessionSearchCommand() *cobra.Command {
 			"--literal matches exact, case-sensitive text, including text inside JSON tool inputs and results where quotes are escaped. " +
 			"FTS and semantic/hybrid modes search messages only. " +
 			"--semantic needs an embedding index; without one, --hybrid returns keyword matches with a note on stderr. " +
+			"For versioned S3 matches, pass s3_manifest_id from the JSON result to session materialize --expected-manifest. " +
 			"JSON returns a numeric next_cursor for further matches; repeat the query, search mode, backend, and filters when continuing.",
 		Example: "  agentsview session search 'model_reasoning_effort = \"xhigh\"' --literal --in tool_input,tool_result\n" +
 			"  agentsview session search 'connection reset' --since 14d --in messages,tool_result --json\n" +

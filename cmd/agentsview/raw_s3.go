@@ -2,12 +2,12 @@ package main
 
 import (
 	"context"
-	"encoding/json/v2"
 	"errors"
-	"fmt"
 	"os"
+	"os/signal"
 	"strings"
 	"sync"
+	"syscall"
 
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/spf13/cobra"
@@ -28,6 +28,10 @@ func rawS3EncryptionRequested() bool {
 	return key || checkpoint
 }
 
+func rawS3Context(parent context.Context) (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
+}
+
 func newRawS3Keygen() *cobra.Command {
 	return &cobra.Command{
 		Use:   "s3-keygen DIR",
@@ -37,16 +41,39 @@ func newRawS3Keygen() *cobra.Command {
 			"Set AGENTSVIEW_S3_CHECKPOINT before first upload to pin signed history outside the bucket.",
 		Args: cobra.ExactArgs(1), SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return raws3.GenerateKeys(cmd.Context(), args[0])
+			ctx, stop := rawS3Context(cmd.Context())
+			defer stop()
+			return raws3.GenerateKeys(ctx, args[0])
 		},
 	}
 }
 
 func openRawS3(ctx context.Context, bucket string, insecure bool) (*raws3.Store, string, error) {
-	return openRawS3WithAccess(ctx, bucket, insecure, os.Getenv("AWS_ACCESS_KEY_ID"), os.Getenv("AWS_SECRET_ACCESS_KEY"), os.Getenv("AWS_SESSION_TOKEN"))
+	return openRawS3Using(ctx, bucket, insecure, raws3.OpenWithKey)
 }
 
-func openRawS3WithAccess(ctx context.Context, bucket string, insecure bool, id, secret, token string) (*raws3.Store, string, error) {
+type rawS3Opener func(context.Context, s3.Config, string, string) (*raws3.Store, error)
+
+func openRawS3Using(ctx context.Context, bucket string, insecure bool, open rawS3Opener) (*raws3.Store, string, error) {
+	return rawS3AccessFromEnv("AWS_").connect(ctx, bucket, insecure, open)
+}
+
+type rawS3Access struct {
+	endpoint, region  string
+	id, secret, token string
+}
+
+func rawS3AccessFromEnv(prefix string) rawS3Access {
+	return rawS3Access{
+		endpoint: strings.TrimRight(os.Getenv("AWS_S3_ENDPOINT"), "/"),
+		region:   os.Getenv("AWS_REGION"),
+		id:       os.Getenv(prefix + "ACCESS_KEY_ID"),
+		secret:   os.Getenv(prefix + "SECRET_ACCESS_KEY"),
+		token:    os.Getenv(prefix + "SESSION_TOKEN"),
+	}
+}
+
+func (a rawS3Access) connect(ctx context.Context, bucket string, insecure bool, open rawS3Opener) (*raws3.Store, string, error) {
 	keyPath := os.Getenv(rawS3KeyFile)
 	if rawS3EncryptionRequested() && keyPath == "" {
 		return nil, "", errors.New("set AGENTSVIEW_S3_KEY_FILE to a private S3 archive key file")
@@ -55,19 +82,18 @@ func openRawS3WithAccess(ctx context.Context, bucket string, insecure bool, id, 
 	if hasCheckpoint && checkpoint == "" {
 		return nil, "", errors.New("AGENTSVIEW_S3_CHECKPOINT must name a local file")
 	}
-	endpoint := strings.TrimRight(os.Getenv("AWS_S3_ENDPOINT"), "/")
-	if id == "" || secret == "" || endpoint == "" {
+	if a.id == "" || a.secret == "" || a.endpoint == "" {
 		return nil, "", errors.New("set AWS_S3_ENDPOINT, AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY")
 	}
-	store, err := raws3.OpenWithKey(ctx, s3.Config{
-		Bucket: bucket, Endpoint: endpoint, Region: os.Getenv("AWS_REGION"),
-		Credentials:            credentials.NewStaticCredentialsProvider(id, secret, token),
+	store, err := open(ctx, s3.Config{
+		Bucket: bucket, Endpoint: a.endpoint, Region: a.region,
+		Credentials:            credentials.NewStaticCredentialsProvider(a.id, a.secret, a.token),
 		AllowInsecureTransport: insecure,
 	}, keyPath, checkpoint)
 	if err != nil {
 		return nil, "", err
 	}
-	return store, endpoint + "/" + bucket + "/" + store.Identity().TenantID, nil
+	return store, a.endpoint + "/" + bucket + "/" + store.Identity().TenantID, nil
 }
 
 func newRawS3Read(restore bool) *cobra.Command {
@@ -90,37 +116,34 @@ func newRawS3Read(restore bool) *cobra.Command {
 		if restore && ((cmd.Flags().Changed("manifest") && manifest == "") || (cmd.Flags().Changed("snapshot") && snapshot == "")) {
 			return errors.New("an explicit restore selection cannot be empty")
 		}
-		store, _, err := openRawS3(cmd.Context(), bucket, insecure)
+		ctx, stop := rawS3Context(cmd.Context())
+		defer stop()
+		store, _, err := openRawS3(ctx, bucket, insecure)
 		if err != nil {
 			return err
 		}
 		var result any
 		switch {
 		case restore && cmd.Flags().Changed("snapshot"):
-			result, err = store.RestoreSnapshot(cmd.Context(), args[0], snapshot)
+			result, err = store.RestoreSnapshot(ctx, args[0], snapshot)
 		case restore:
-			result, err = store.Restore(cmd.Context(), args[0], manifest)
+			result, err = store.Restore(ctx, args[0], manifest)
 		case snapshots:
-			result, err = store.Snapshots(cmd.Context())
+			result, err = store.Snapshots(ctx)
 		default:
-			result, err = store.Catalog(cmd.Context())
+			result, err = store.Catalog(ctx)
 		}
 		if err != nil {
 			return err
 		}
-		data, err := json.Marshal(result)
-		if err != nil {
-			return err
-		}
-		_, err = fmt.Fprintln(cmd.OutOrStdout(), string(data))
-		return err
+		return writeArchiveJSON(cmd.OutOrStdout(), result)
 	}
 	return cmd
 }
 
 // rawS3Push records successful remote acknowledgements for this invocation.
 // A backfill may also reuse an earlier local proof without uploading anything.
-// Those are included in the existing aggregate counters only.
+// Report those separately from this invocation’s confirmations.
 type rawS3Push struct {
 	rawupload.Transport
 	mu        sync.Mutex

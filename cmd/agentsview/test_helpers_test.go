@@ -2,15 +2,14 @@ package main
 
 import (
 	"bytes"
-	"errors"
 	"io"
 	"log"
 	"os"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.kenn.io/agentsview/internal/testutil"
 )
 
 // requireReturns runs fn and fails the test if it has not returned within a
@@ -150,27 +149,7 @@ func writeTestFile(t *testing.T, path string, content []byte) {
 	require.NoError(t, os.WriteFile(path, content, 0o644), "write %s", path)
 }
 
-// requireSymlinkOrSkip creates a symlink from link to target, skipping the test
-// when the platform or filesystem does not support symlinks. The target must
-// exist first: os.Symlink on Windows types the link (file vs directory) by
-// statting the target at creation time, and a link created before its
-// directory target exists becomes a file symlink whose directory reads later
-// fail with access denied.
 func requireSymlinkOrSkip(t *testing.T, target, link string) {
 	t.Helper()
-	_, statErr := os.Stat(target)
-	require.NoError(t, statErr,
-		"symlink target must exist before creating the link")
-	err := os.Symlink(target, link)
-	if err == nil {
-		return
-	}
-	if errors.Is(err, syscall.EPERM) ||
-		errors.Is(err, syscall.EACCES) ||
-		errors.Is(err, os.ErrPermission) ||
-		errors.Is(err, syscall.ENOSYS) ||
-		errors.Is(err, syscall.ENOTSUP) {
-		t.Skip("symlinks not supported:", err)
-	}
-	require.NoError(t, err, "symlink")
+	testutil.RequireSymlinkOrSkip(t, target, link)
 }

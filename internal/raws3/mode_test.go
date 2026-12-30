@@ -53,6 +53,26 @@ func TestArchiveModeFirstWriter(t *testing.T) {
 	}
 }
 
+func TestArchiveModeRejectsLegacyNativeBucket(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	bucket, err := local.New(t.TempDir())
+	require.NoError(t, err)
+
+	// These exact bytes and key were written by the retired native uploader.
+	data := []byte("agentsview-native-v1\n")
+	_, err = bucket.Publish(ctx, "agentsview-raw-mode-v1", bytes.NewReader(data), int64(len(data)), sha256.Sum256(data))
+	require.NoError(t, err)
+	public, signing, err := ed25519.GenerateKey(nil)
+	require.NoError(t, err)
+	plain := &Store{mode: bucket}
+	encrypted := &Store{mode: bucket, keys: &archiveKeys{public: public, signer: signing}}
+	for _, store := range []*Store{plain, encrypted} {
+		require.ErrorIs(t, store.checkMode(ctx, false), errArchiveMode)
+		require.ErrorIs(t, store.checkMode(ctx, true), errArchiveMode)
+	}
+}
+
 func TestArchiveModeMissingMarker(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()

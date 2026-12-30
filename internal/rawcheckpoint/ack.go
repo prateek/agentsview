@@ -24,6 +24,8 @@ const (
 	GenerationFailureTransient             GenerationFailureClass = "transient"
 	GenerationFailureParentReceiptConflict GenerationFailureClass = "parent_receipt_conflict"
 	GenerationFailurePermanent             GenerationFailureClass = "permanent"
+	GenerationFailureCatalogFull           GenerationFailureClass = "catalog_full"
+	GenerationFailureAuthorization         GenerationFailureClass = "authorization"
 )
 
 // AcknowledgeResult reports whether an acknowledgement was replayed and what
@@ -164,6 +166,19 @@ func (s *Store) finalizeNextManifest(ctx context.Context, deviceID, runID string
 				return err
 			}
 		}
+		// A full catalog blocks every source at this destination. Keep
+		// subsequent captures queued until the writer rotates the archive.
+		var full bool
+		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(
+			SELECT 1 FROM outbox_generations WHERE blocked = 1
+			AND error_class = ? AND state = 'finalized')`,
+			GenerationFailureCatalogFull,
+		).Scan(&full); err != nil {
+			return fmt.Errorf("rawcheckpoint: check destination capacity: %w", err)
+		}
+		if full {
+			return rawsync.ErrCatalogFull
+		}
 		prefix := ""
 		scope := ""
 		args := []any{}
@@ -240,18 +255,13 @@ func (s *Store) RecordGenerationFailure(
 	attemptIncrement := 0
 	retryStamp := ""
 	switch class {
-	case GenerationFailureTransient:
+	case GenerationFailureTransient, GenerationFailureAuthorization:
 		if retryAt.IsZero() {
 			return ErrGenerationFailureConflict
 		}
 		retryStamp = checkpointTimestamp(retryAt)
 		attemptIncrement = 1
-	case GenerationFailureParentReceiptConflict:
-		if !retryAt.IsZero() {
-			return ErrGenerationFailureConflict
-		}
-		blocked = 1
-	case GenerationFailurePermanent:
+	case GenerationFailureParentReceiptConflict, GenerationFailureCatalogFull, GenerationFailurePermanent:
 		if !retryAt.IsZero() {
 			return ErrGenerationFailureConflict
 		}

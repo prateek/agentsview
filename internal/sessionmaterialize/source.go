@@ -92,6 +92,9 @@ func MaterializeWithDB(ctx context.Context, cfg config.Config, database *db.DB, 
 	if info, err := os.Stat(cwd); err != nil || !info.IsDir() {
 		return Result{}, fmt.Errorf("cwd must be an existing directory: %s", cwd)
 	}
+	if session.FilePath != nil && strings.HasPrefix(*session.FilePath, "s3-archive://") {
+		return materializeS3Archive(ctx, cfg, database, session, cwd)
+	}
 	if session.Agent == "pi" {
 		return materializePi(ctx, cfg, session, cwd)
 	}
@@ -161,6 +164,13 @@ func MaterializeWithDB(ctx context.Context, cfg config.Config, database *db.DB, 
 	if err != nil {
 		return Result{}, sourceReadError(err)
 	}
+	return installClaude(ctx, session, cwd, source, id, files, "")
+}
+
+func installClaude(ctx context.Context, session *db.Session, cwd, source, id string, files []sourceFile, isolatedHome string) (Result, error) {
+	if len(files) == 0 {
+		return Result{}, errSourceUnavailable
+	}
 	parent := session.SourceSessionID
 	if parent != "" {
 		parentHost, rawParent := parser.StripHostPrefix(parent)
@@ -169,14 +179,20 @@ func MaterializeWithDB(ctx context.Context, cfg config.Config, database *db.DB, 
 		}
 		parent = rawParent
 	}
-	primary, err := clearClaudeWorktree(files[0].data, id, parent) //nolint:nilaway // Successful source reads always include the primary file.
+	primary, err := clearClaudeWorktree(files[0].data, id, parent)
 	if err != nil {
 		return Result{}, err
 	}
 	files[0].data = primary
-	dest, home, projectOverride, err := claudeDestination(cwd, id)
-	if err != nil {
-		return Result{}, err
+	var dest, home, projectOverride string
+	if isolatedHome != "" {
+		home = isolatedHome
+		dest = filepath.Join(home, "projects", capture.ClaudeProjectDir(cwd), id+".jsonl")
+	} else {
+		dest, home, projectOverride, err = claudeDestination(cwd, id)
+		if err != nil {
+			return Result{}, err
+		}
 	}
 	installed := make([]installFile, 0, len(files))
 	base := strings.TrimSuffix(dest, ".jsonl")
@@ -186,6 +202,11 @@ func MaterializeWithDB(ctx context.Context, cfg config.Config, database *db.DB, 
 	installed = append(installed, installFile{dest, files[0].data})
 	paths := make([]string, len(installed))
 	for i, f := range installed {
+		if isolatedHome != "" {
+			if err := checkArchiveDir(ctx, filepath.Dir(f.path)); err != nil {
+				return Result{}, err
+			}
+		}
 		paths[i] = f.path
 	}
 	changed, err := publishFiles(ctx, installed)

@@ -1,34 +1,36 @@
-package db
+package db_test
 
 import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.kenn.io/agentsview/internal/db"
+	"go.kenn.io/agentsview/internal/dbtest"
 )
 
 func TestFileBackedSessionCountForArchiveSource(t *testing.T) {
-	database := testDB(t)
+	database := dbtest.OpenTestDB(t)
 	write := archiveProvenanceWrite(t, database)
 	write.Session.MessageCount = 1
-	_, err := database.WriteSessionBatchAtomic(t.Context(), []SessionBatchWrite{write})
+	_, err := database.WriteSessionBatchAtomic(t.Context(), []db.SessionBatchWrite{write})
 	require.NoError(t, err)
-	insertSession(t, database, write.Session.Machine+"~unowned", "project", func(s *Session) {
+	dbtest.SeedSession(t, database, write.Session.Machine+"~unowned", "project", func(s *db.Session) {
 		s.Machine = write.Session.Machine
 	})
 
 	for _, tc := range []struct {
 		name   string
-		change func(*ArchiveSourceProvenance)
+		change func(*db.ArchiveSourceProvenance)
 		want   int
 	}{
 		{name: "selected source", want: 1},
-		{name: "same source in another snapshot", change: func(p *ArchiveSourceProvenance) { p.Attachment.SnapshotID = "another-snapshot" }, want: 1},
-		{name: "another archive", change: func(p *ArchiveSourceProvenance) { p.Source.ArchiveID = "another-archive" }},
-		{name: "another device", change: func(p *ArchiveSourceProvenance) { p.Source.DeviceID = "cccccccccccccccccccccccccccccccc" }},
-		{name: "another root", change: func(p *ArchiveSourceProvenance) { p.Source.RootID = "another-root" }},
-		{name: "another source", change: func(p *ArchiveSourceProvenance) { p.Source.SourceKey = "another-source" }},
-		{name: "another manifest", change: func(p *ArchiveSourceProvenance) { p.ManifestID = "another-manifest" }},
+		{name: "same source in another snapshot", change: func(p *db.ArchiveSourceProvenance) { p.Attachment.SnapshotID = "another-snapshot" }, want: 1},
+		{name: "another archive", change: func(p *db.ArchiveSourceProvenance) { p.Source.ArchiveID = "another-archive" }},
+		{name: "another device", change: func(p *db.ArchiveSourceProvenance) { p.Source.DeviceID = "cccccccccccccccccccccccccccccccc" }},
+		{name: "another root", change: func(p *db.ArchiveSourceProvenance) { p.Source.RootID = "another-root" }},
+		{name: "another source", change: func(p *db.ArchiveSourceProvenance) { p.Source.SourceKey = "another-source" }},
+		{name: "another manifest", change: func(p *db.ArchiveSourceProvenance) { p.ManifestID = "another-manifest" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := write.ArchiveProvenance.ArchiveSourceProvenance

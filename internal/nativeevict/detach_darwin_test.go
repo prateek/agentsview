@@ -1,6 +1,7 @@
 package nativeevict
 
 import (
+	"context"
 	"crypto/sha256"
 	"os"
 	"path/filepath"
@@ -10,6 +11,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 )
+
+func approveRemoval(ctx context.Context) error { return ctx.Err() }
 
 func nativeDetachFixture(t *testing.T) (string, string, [32]byte) {
 	t.Helper()
@@ -32,12 +35,12 @@ func TestDetachNative(t *testing.T) {
 	t.Parallel()
 	path, staged, digest := nativeDetachFixture(t)
 	before := time.Now().Add(time.Hour)
-	action, err := detachNative(t.Context(), path, staged, digest, before, false)
+	action, err := detachNative(t.Context(), path, staged, digest, before, nil)
 	require.NoError(t, err)
 	require.Equal(t, "eligible", action)
 	require.FileExists(t, path)
 	require.NoFileExists(t, staged)
-	action, err = detachNative(t.Context(), path, staged, digest, before, true)
+	action, err = detachNative(t.Context(), path, staged, digest, before, approveRemoval)
 	require.NoError(t, err)
 	require.Equal(t, "removed", action)
 	require.NoFileExists(t, path)
@@ -51,7 +54,7 @@ func TestDetachNativeBusy(t *testing.T) {
 	writer, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = writer.Close() })
-	action, err := detachNative(t.Context(), path, staged, digest, time.Now().Add(time.Hour), true)
+	action, err := detachNative(t.Context(), path, staged, digest, time.Now().Add(time.Hour), approveRemoval)
 	require.ErrorIs(t, err, errNativeBusy)
 	require.Equal(t, "deferred", action)
 	_, err = writer.WriteString(" and last")
@@ -91,7 +94,7 @@ func TestDetachNativeGuards(t *testing.T) {
 			case "untrusted staging":
 				require.NoError(t, os.Chmod(filepath.Dir(staged), 0o755))
 			}
-			action, err := detachNative(t.Context(), path, staged, digest, before, true)
+			action, err := detachNative(t.Context(), path, staged, digest, before, approveRemoval)
 			require.Error(t, err)
 			require.Equal(t, "deferred", action)
 			data, err := os.ReadFile(path)
@@ -123,7 +126,7 @@ func TestDetachNativeChangedAfterVerification(t *testing.T) {
 			require.NoError(t, os.WriteFile(path, []byte(want), 0o600))
 			old := time.Unix(0, original.Mtim.Nano())
 			require.NoError(t, os.Chtimes(path, old, old))
-			require.ErrorIs(t, src.detach(t.Context(), dst, original, digest), errNativeChanged)
+			require.ErrorIs(t, src.detach(t.Context(), dst, original, digest, approveRemoval), errNativeChanged)
 			data, err := os.ReadFile(path)
 			require.NoError(t, err)
 			require.Equal(t, want, string(data))
@@ -149,4 +152,25 @@ func TestDetachNativePreservesRecreatedSource(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, want, string(data))
 	}
+}
+
+func TestNativeProofRecheckPreservesConcurrentEdits(t *testing.T) {
+	t.Parallel()
+	path, staged, digest := nativeDetachFixture(t)
+	before := time.Now().Add(time.Hour)
+	recheck := func(context.Context) error {
+		// Restore the previous size and mtime after editing the detached file.
+		// The final check must still catch the changed ctime.
+		info, err := os.Stat(staged)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(staged, []byte("other"), 0o600))
+		return os.Chtimes(staged, info.ModTime(), info.ModTime())
+	}
+	action, err := detachNative(t.Context(), path, staged, digest, before, recheck)
+	require.ErrorIs(t, err, errNativeChanged)
+	require.Equal(t, "deferred", action)
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "other", string(data))
+	require.NoFileExists(t, staged)
 }

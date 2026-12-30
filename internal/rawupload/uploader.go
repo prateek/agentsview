@@ -29,6 +29,10 @@ const (
 // ErrPermanentFailure marks an upload rejection that was durably blocked.
 var ErrPermanentFailure = errors.New("rawupload: permanent upload failure")
 
+// ErrAuthorization indicates that refreshing credentials or permissions may
+// allow this queued generation to resume without changing its contents.
+var ErrAuthorization = errors.New("rawupload: destination access denied")
+
 // Transport is the rawclient surface required by the outbox uploader.
 type Transport interface {
 	MissingObjects(
@@ -56,10 +60,13 @@ type Uploader struct {
 	// ValidateEntries applies permanent destination limits to generations
 	// queued before capture enforced them. It runs before any remote I/O.
 	ValidateEntries func([]rawsync.Entry) error
-	store           *rawcheckpoint.Store
-	transport       Transport
-	deviceID        string
-	now             func() time.Time
+	// Authorize checks live privacy rules on the exact queued generation,
+	// including retries and work captured by older binaries.
+	Authorize func(context.Context, rawsync.Manifest) error
+	store     *rawcheckpoint.Store
+	transport Transport
+	deviceID  string
+	now       func() time.Time
 }
 
 // New constructs an uploader for one already-configured device.
@@ -111,6 +118,11 @@ func (u *Uploader) uploadNext(ctx context.Context, runID string) (Result, bool, 
 		if u.ValidateEntries != nil {
 			if err := u.ValidateEntries(manifest.Entries); err != nil {
 				return Result{}, true, u.rejectGeneration(ctx, manifest.CaptureID, err)
+			}
+		}
+		if u.Authorize != nil {
+			if err := u.Authorize(ctx, manifest); err != nil {
+				return Result{}, true, u.recordFailure(ctx, manifest.CaptureID, err)
 			}
 		}
 		objects := manifestObjects(manifest)
@@ -181,6 +193,23 @@ func (u *Uploader) recordFailure(
 			class = rawcheckpoint.GenerationFailurePermanent
 			retryAt = time.Time{}
 		}
+	} else if errors.Is(cause, rawsync.ErrParentConflict) {
+		// A divergent S3 head cannot be automatically adopted. An identical
+		// replay was already recognized by CommitManifest.
+		if err := u.store.RecordGenerationFailure(ctx, u.deviceID, captureID,
+			rawcheckpoint.GenerationFailureParentReceiptConflict, time.Time{}); err != nil {
+			return errors.Join(cause, err)
+		}
+		return errors.Join(ErrPermanentFailure, cause)
+	} else if errors.Is(cause, rawsync.ErrCatalogFull) {
+		return errors.Join(cause, u.store.RecordGenerationFailure(ctx, u.deviceID,
+			captureID, rawcheckpoint.GenerationFailureCatalogFull, time.Time{}))
+	} else if status, ok := errors.AsType[interface {
+		error
+		HTTPStatusCode() int
+	}](cause); ok && (status.HTTPStatusCode() == http.StatusUnauthorized || status.HTTPStatusCode() == http.StatusForbidden) {
+		class = rawcheckpoint.GenerationFailureAuthorization
+		cause = errors.Join(ErrAuthorization, cause)
 	}
 	if class == rawcheckpoint.GenerationFailureParentReceiptConflict {
 		reconciled := rawcheckpoint.SourceHead{
@@ -195,7 +224,7 @@ func (u *Uploader) recordFailure(
 		}
 		return cause
 	}
-	if class == rawcheckpoint.GenerationFailureTransient {
+	if class == rawcheckpoint.GenerationFailureTransient || class == rawcheckpoint.GenerationFailureAuthorization {
 		attempts, err := u.store.GenerationAttempts(ctx, u.deviceID, captureID)
 		if err != nil {
 			return errors.Join(cause, err)

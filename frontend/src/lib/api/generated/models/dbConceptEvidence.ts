@@ -10,6 +10,8 @@ export interface DbConceptEvidence {
    * @maxItems 2
    */
   ordinal_range: number[];
+  /** Exact versioned S3 manifest that supplied this evidence. */
+  s3_manifest_id?: string;
   score: number;
   snippet: string;
   transcript_revision?: string;

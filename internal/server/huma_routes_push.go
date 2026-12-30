@@ -669,6 +669,13 @@ func (s *Server) humaReplicaPush(
 	if local.WriterClosed() {
 		return nil, writerClosedError(s.archiveStale())
 	}
+	cfg := s.ingestionConfig()
+	if err := archivepush.CheckReplicaSource(ctx, cfg, local); err != nil {
+		if errors.Is(err, archivepush.ErrS3Reader) {
+			return nil, apiError(http.StatusForbidden, err.Error())
+		}
+		return nil, apiError(http.StatusInternalServerError, err.Error())
+	}
 	target, err := s.replicaPushTarget(replica, in.Body)
 	if err != nil {
 		return nil, apiError(http.StatusBadRequest, err.Error())
@@ -681,7 +688,7 @@ func (s *Server) humaReplicaPush(
 	if err := replica.ValidateTarget(target); err != nil {
 		return nil, apiError(http.StatusBadRequest, name+" push: "+err.Error())
 	}
-	if err := validatePushWatchScope(ctx, in.Body, s.ingestionConfig()); err != nil {
+	if err := validatePushWatchScope(ctx, in.Body, cfg); err != nil {
 		return nil, apiError(http.StatusBadRequest, err.Error())
 	}
 

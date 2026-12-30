@@ -4,15 +4,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 
 	"github.com/spf13/cobra"
 	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/db"
+	"go.kenn.io/agentsview/internal/s3reader"
 	"go.kenn.io/agentsview/internal/sessionmaterialize"
 )
 
+var materializeManifestID = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
 func newSessionMaterializeCommand() *cobra.Command {
-	var cwd string
+	var cwd, expectedManifest string
 	cmd := &cobra.Command{
 		Use:   "materialize <id>",
 		Short: "Install original session files for native resume",
@@ -29,6 +33,9 @@ func newSessionMaterializeCommand() *cobra.Command {
 			}
 			if cwd == "" {
 				return errors.New("--cwd is required")
+			}
+			if cmd.Flags().Changed("expected-manifest") && !materializeManifestID.MatchString(expectedManifest) {
+				return errors.New("--expected-manifest requires 64 lowercase hexadecimal characters")
 			}
 			cfg, err := config.LoadReadOnlyFor(config.ScopeLocal)
 			if err != nil {
@@ -53,6 +60,15 @@ func newSessionMaterializeCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if expectedManifest != "" {
+				_, indexed, err := s3reader.RevisionRef(session)
+				if err != nil {
+					return errors.New("--expected-manifest requires a versioned S3 session")
+				}
+				if indexed != expectedManifest {
+					return errors.New("indexed S3 revision changed since selection. Search again and use s3_manifest_id from the selected match")
+				}
+			}
 			result, err := sessionmaterialize.MaterializeWithDB(cmd.Context(), cfg, database, session, cwd)
 			if err != nil {
 				return err
@@ -65,6 +81,7 @@ func newSessionMaterializeCommand() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&cwd, "cwd", "", "Existing local checkout for the resumed session")
+	cmd.Flags().StringVar(&expectedManifest, "expected-manifest", "", "Require the exact s3_manifest_id from session search --json")
 	return cmd
 }
 

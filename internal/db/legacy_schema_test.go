@@ -181,9 +181,11 @@ func TestOpenLegacySchemasPreservesArchiveAndRequestsResync(t *testing.T) {
 
 			d, err := Open(t.Context(), path)
 			require.NoError(t, err)
-			var freshnessIndex int
-			require.NoError(t, d.getReader().QueryRow(t.Context(), "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_sessions_source_freshness'").Scan(&freshnessIndex))
-			assert.Equal(t, 1, freshnessIndex)
+			for _, name := range []string{"idx_sessions_source_freshness", "idx_sessions_capture_deleted"} {
+				var count int
+				require.NoError(t, d.getReader().QueryRow(t.Context(), "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = ?", name).Scan(&count))
+				assert.Equal(t, 1, count, name)
+			}
 			assert.True(t, d.NeedsResync())
 			version, only, err := readUserVersion(t.Context(), d.getReader())
 			require.NoError(t, err)

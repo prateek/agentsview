@@ -15,6 +15,7 @@ import (
 	"github.com/spf13/cobra"
 	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/pathutil"
+	"go.kenn.io/agentsview/internal/s3reader"
 	"go.kenn.io/agentsview/internal/service"
 	"go.kenn.io/agentsview/internal/servicehttp"
 	"go.kenn.io/agentsview/internal/sync"
@@ -75,6 +76,9 @@ func syncService(ctx context.Context,
 	if tr.Mode == transportHTTP {
 		return servicehttp.NewHTTPBackend(tr.URL, cfg.AuthToken, tr.ReadOnly, tr.BrowserURL),
 			func() {}, nil
+	}
+	if err := s3reader.ValidateRoots(ctx, cfg); err != nil {
+		return nil, nil, err
 	}
 	d, lock, err := openWriteDB(ctx, cfg)
 	if err != nil {

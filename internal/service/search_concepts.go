@@ -142,7 +142,7 @@ func (b *directBackend) searchContentConcepts(
 			evidence[alt.Member.leg] = db.ConceptEvidence{
 				Concept: concepts[alt.Member.leg], Ordinal: match.Ordinal,
 				OrdinalRange: match.OrdinalRange, Snippet: match.Snippet,
-				Score: score, TranscriptRevision: match.TranscriptRevision,
+				Score: score, TranscriptRevision: match.TranscriptRevision, S3ManifestID: match.S3ManifestID,
 			}
 		}
 		first := hit.Alternates[0].Member

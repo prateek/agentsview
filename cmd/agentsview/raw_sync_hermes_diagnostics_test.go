@@ -14,6 +14,8 @@ import (
 	"go.kenn.io/agentsview/internal/parser"
 	"go.kenn.io/agentsview/internal/rawcapture"
 	"go.kenn.io/agentsview/internal/rawcheckpoint"
+	"go.kenn.io/agentsview/internal/rawselection"
+	"go.kenn.io/agentsview/internal/rawselection/selectiontest"
 	"go.kenn.io/agentsview/internal/rawwatch"
 )
 
@@ -35,7 +37,7 @@ func hermesDiagnosticCases() []hermesDiagnosticCase {
 			root: func(t *testing.T, base string) string {
 				t.Helper()
 				home := filepath.Join(base, "agents", "sessions")
-				writeHermesProfileState(t, home, "home-session")
+				selectiontest.WriteHermesProfileState(t, home, "home-session")
 				return home
 			},
 			warning: func(root string) string {
@@ -50,9 +52,9 @@ func hermesDiagnosticCases() []hermesDiagnosticCase {
 			root: func(t *testing.T, base string) string {
 				t.Helper()
 				home := filepath.Join(base, "home")
-				writeHermesProfileState(t, home, "home-session")
+				selectiontest.WriteHermesProfileState(t, home, "home-session")
 				store := filepath.Join(home, "store")
-				writeHermesProfileState(t, store, "store-session")
+				selectiontest.WriteHermesProfileState(t, store, "store-session")
 				requireSymlinkOrSkip(t, store, filepath.Join(home, "sessions"))
 				return filepath.Join(home, "sessions")
 			},
@@ -66,7 +68,7 @@ func hermesDiagnosticCases() []hermesDiagnosticCase {
 			root: func(t *testing.T, base string) string {
 				t.Helper()
 				home := filepath.Join(base, "home")
-				writeHermesProfileState(t, home, "home-session")
+				selectiontest.WriteHermesProfileState(t, home, "home-session")
 				outside := filepath.Join(base, "outside", "sessions")
 				require.NoError(t, os.MkdirAll(outside, 0o700))
 				require.NoError(t, os.WriteFile(filepath.Join(outside, "one.jsonl"), []byte("{}\n"), 0o600))
@@ -83,7 +85,7 @@ func hermesDiagnosticCases() []hermesDiagnosticCase {
 			root: func(t *testing.T, base string) string {
 				t.Helper()
 				home := filepath.Join(base, "home")
-				writeHermesProfileState(t, home, "home-session")
+				selectiontest.WriteHermesProfileState(t, home, "home-session")
 				outside := filepath.Join(base, "outside", "sessions")
 				require.NoError(t, os.MkdirAll(outside, 0o700))
 				requireSymlinkOrSkip(t, outside, filepath.Join(home, "sessions"))
@@ -102,7 +104,7 @@ func hermesDiagnosticCases() []hermesDiagnosticCase {
 				home := filepath.Join(base, "home")
 				require.NoError(t, os.MkdirAll(filepath.Join(home, "sessions"), 0o700))
 				store := filepath.Join(base, "store")
-				writeHermesProfileState(t, store, "store-session")
+				selectiontest.WriteHermesProfileState(t, store, "store-session")
 				requireSymlinkOrSkip(t, filepath.Join(store, "state.db"), filepath.Join(home, "state.db"))
 				return home
 			},
@@ -115,7 +117,7 @@ func hermesDiagnosticCases() []hermesDiagnosticCase {
 			root: func(t *testing.T, base string) string {
 				t.Helper()
 				home := filepath.Join(base, "home")
-				writeHermesProfileState(t, home, "home-session")
+				selectiontest.WriteHermesProfileState(t, home, "home-session")
 				require.NoError(t, os.WriteFile(filepath.Join(home, "sessions"), []byte("not a directory"), 0o600))
 				return home
 			},
@@ -144,12 +146,12 @@ func TestRawSyncHermesSkippedRootWarnsOnStderr(t *testing.T) {
 			base, err := filepath.EvalSymlinks(t.TempDir())
 			require.NoError(t, err)
 			root := tc.root(t, base)
-			cfg := loadHermesRootConfig(t, root)
+			cfg := selectiontest.HermesConfig(t, root)
 			backfill := rawSyncBackfillConfig{
 				RunID: "skipped", DeviceID: "device-a", Server: "https://sync.example.test",
 				Providers: []string{"hermes"}, Format: "json", BatchSize: defaultRawSyncBackfillBatch,
 			}
-			selected, err := selectRawSyncBackfillProviders(cfg, backfill.Providers)
+			selected, err := rawselection.Backfill(t.Context(), cfg, backfill.Providers)
 			require.NoError(t, err)
 			checkpoint, err := rawcheckpoint.Open(t.Context(), filepath.Join(t.TempDir(), "backfill.db"))
 			require.NoError(t, err)
@@ -178,7 +180,7 @@ func TestRawSyncHermesSkippedRootWarnsOnStderr(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, store.Close()) })
 			require.NoError(t, store.SetDevice(t.Context(), "device-a"))
-			providers, _, err := rawSyncProvidersAndRoots(t.Context(), cfg)
+			providers, _, err := rawselection.Watch(t.Context(), cfg)
 			require.NoError(t, err)
 			capturer := rawcapture.New(store)
 			// Registered after the store, so the bounded discovery scan stops

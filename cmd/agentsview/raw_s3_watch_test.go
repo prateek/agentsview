@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/parser"
+	"go.kenn.io/agentsview/internal/rawselection"
 )
 
 func TestRawS3WatchRejectsUnscopedAndUnboundedRuns(t *testing.T) {
@@ -33,7 +34,7 @@ func TestRawS3WatchSelectsOnlyRequestedProviders(t *testing.T) {
 	cfg := config.Config{AgentDirs: map[parser.AgentType][]string{
 		parser.AgentClaude: {t.TempDir()}, parser.AgentCodex: {codex},
 	}}
-	providers, roots, err := rawSyncProvidersAndRoots(t.Context(), cfg, "claude")
+	providers, roots, err := rawselection.Watch(t.Context(), cfg, "claude")
 	require.NoError(t, err)
 	require.Len(t, providers, 1)
 	assert.Equal(t, parser.AgentClaude, providers[0].Definition().Type)

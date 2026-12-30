@@ -11,12 +11,39 @@ package archivepush
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 
+	"go.kenn.io/agentsview/internal/config"
+	"go.kenn.io/agentsview/internal/db"
+	"go.kenn.io/agentsview/internal/s3reader"
 	"go.kenn.io/agentsview/internal/storage"
 	syncpkg "go.kenn.io/agentsview/internal/sync"
 )
+
+var ErrS3Reader = errors.New("replica push is disabled for archives with S3 readers or their retained history. Use a separate data directory for replication")
+
+// CheckReplicaSource runs in the process that owns the local archive, before
+// connecting to the replica. Configured readers could import during a push,
+// and removing a subscription leaves its searchable history behind.
+func CheckReplicaSource(ctx context.Context, cfg config.Config, database *db.DB) error {
+	if len(cfg.S3Readers) > 0 {
+		return ErrS3Reader
+	}
+	// A direct push or watch can ingest local files after this check.
+	if err := s3reader.ValidateRoots(ctx, cfg); err != nil {
+		return errors.Join(ErrS3Reader, err)
+	}
+	retained, err := database.HasS3Readers(ctx)
+	if err != nil {
+		return fmt.Errorf("checking for retained S3 history: %w", err)
+	}
+	if retained {
+		return ErrS3Reader
+	}
+	return nil
+}
 
 // RefreshPricing refreshes model pricing before a push. A failed refresh is
 // logged and the push continues with the prices on hand, unless ctx ended.

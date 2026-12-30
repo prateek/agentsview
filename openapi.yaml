@@ -1569,6 +1569,9 @@ components:
           maxItems: 2
           minItems: 2
           type: array
+        s3_manifest_id:
+          description: Exact versioned S3 manifest that supplied this evidence.
+          type: string
         score:
           format: double
           type: number
@@ -1638,6 +1641,9 @@ components:
         relationship:
           type: string
         role:
+          type: string
+        s3_manifest_id:
+          description: Exact versioned S3 manifest that supplied this result. Pass to session materialize --expected-manifest.
           type: string
         score:
           format: double
@@ -3054,6 +3060,9 @@ components:
         rank:
           format: double
           type: number
+        s3_manifest_id:
+          description: Exact versioned S3 manifest that supplied this result. Pass to session materialize --expected-manifest.
+          type: string
         session_ended_at:
           type: string
         session_id:

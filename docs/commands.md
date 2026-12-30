@@ -1,5 +1,5 @@
 ---
-last_edited: 2026-12-24
+last_edited: 2026-12-29
 title: CLI Reference
 description: All AgentsView commands, flags, and environment variables
 ---
@@ -478,61 +478,6 @@ behavior, failure codes, and a complete GitHub Actions job.
 
 ______________________________________________________________________
 
-### `agentsview source publish`
-
-Publish a single finished Claude or Codex session to a private
-[S3-compatible session source](/docs/configuration/#s3-compatible-session-sources).
-End the session, run `agentsview source sync --rescan`, and use its full local ID.
-
-```bash
-agentsview source publish "$SESSION_ID" --to s3://example-native/laptop/raw/claude --json
-agentsview source publish "$CODEX_ID" --to s3://example-native/laptop/raw/codex --json
-```
-
-The bucket and its readers receive the **plaintext original**, including any
-secrets in it. Use a separate machine label for each writing home and supply
-the documented S3 environment credentials with read and write access. Use
-HTTPS except for local loopback tests. The bucket must support conditional
-writes. Configured read roots never trigger uploads.
-
-Use a dedicated bucket for native publication. Grant `ListBucket` for the
-`agentsview-raw-` prefix and grant read and conditional create access to
-the root marker `agentsview-raw-mode-v1`. The first publication attempt
-reserves this bucket for native transcripts, even if the upload later fails.
-Keep the marker out of lifecycle rules. An unreadable marker, incomplete
-listing or raw archive objects block publication.
-
-The command checks the original against its indexed hash. Stop and
-resync if the original changes. Use regular files under configured local
-roots. The following standalone formats are supported.
-
-- Claude uses `<project>/<uuid>.jsonl` with one message chain, matching
-  native session and message IDs, and no companion directory. A branch
-  in the same file prevents publishing even if you select only its parent.
-- Codex uses an uncompressed `YYYY/MM/DD/rollout-*.jsonl` with a matching
-  timestamp and thread ID and no compressed sibling. Use the full
-  `codex:<uuid>` session ID. Paged history, forks, subagents and rollouts
-  with structured sources are unsupported. The shared session index stays
-  on the sender.
-
-The command reads the object back before reporting `created` or `unchanged`.
-JSON output includes the exact URI and SHA-256 digest of the verified bytes.
-The first write requires an unused key. A retry verifies the existing bytes.
-A different object causes a conflict and stays in place. No local files are
-removed. On the receiver, add the destination root to the corresponding
-agent's `dirs` and run `agentsview source sync --rescan`.
-
-After continuing the same session, sync it locally and repeat the publication
-with `--append`. This option requires an existing object. AgentsView checks
-that the remote bytes end at a line boundary and exactly match the beginning
-of the local transcript. It replaces the **whole object** only if the ETag
-still matches that read. A successful replacement reports `updated`. The
-key holds only the latest transcript. Keep separate backups for history.
-
-A shorter, rewritten or divergent local file cannot replace the stored one.
-If another writer races the update or verification fails, check the current
-object before retrying. A failed verification can follow a successful write.
-
 <a id="agentsview-raw-sync"></a>
 
 ### `agentsview source raw`
@@ -613,17 +558,34 @@ transcripts, paths and metadata. For a private encrypted archive, follow
 Keep the writer's data directory and checkpoint across runs. Use a separate
 data directory when switching away from an existing hosted raw-sync setup.
 
+Check the selected providers and their directories before starting. Each
+upload includes original files and their companions. They can contain
+prompts, tool results, images and credentials that local search omits.
+Encryption still gives everyone with a reader key and bucket access the
+full contents. Pass `--allow-full-content` only if you intend this. It is
+required when local settings omit content, including the default tool
+result filters. Update scheduled commands as well.
+
+Consent does not override exclusions. A shared file can expose several
+sessions, so one excluded session can prevent the whole source from
+uploading. The writer also blocks files whose membership it cannot
+verify under a restriction. Examples include shared database backups
+and the global Codex title index. Check workspace filters and local
+exclusions on the writer.
+Pending work is checked again before transfer. An exclusion cannot recall
+earlier uploads. Keep installed reader homes outside every writer root.
+
 Set `AWS_S3_ENDPOINT` to a trusted, direct HTTPS endpoint without redirects,
 `AWS_REGION` to the provider's region and supply `AWS_ACCESS_KEY_ID`,
-`AWS_SECRET_ACCESS_KEY`
-and, for temporary credentials, `AWS_SESSION_TOKEN` through the environment.
+`AWS_SECRET_ACCESS_KEY` and, for temporary credentials, `AWS_SESSION_TOKEN`
+through the environment.
 Use a store supporting conditional creates and consistent list and get
 operations. The writer needs list, read and create access. Readers need list
 and read access only.
 
 ```bash
 agentsview source raw backfill --s3-bucket example-history --run-id initial \
-  --provider claude --provider codex --format json
+  --allow-full-content --provider claude --provider codex --format json
 agentsview source raw s3-list --s3-bucket example-history
 agentsview source raw s3-restore recovered --s3-bucket example-history
 agentsview source raw s3-restore earlier --s3-bucket example-history --manifest "$manifest_id"
@@ -631,7 +593,12 @@ agentsview source raw s3-restore earlier --s3-bucket example-history --manifest 
 
 Use the same run ID to resume interrupted work and a new one to capture
 later changes. The JSON `committed` field reports remote acknowledgements
-during this invocation. An unchanged source can reuse a local checkpoint.
+during this invocation. For the selected run, `fresh_acknowledgements`
+counts new receipts and `reused_acknowledgements` counts earlier ones.
+A completed scan alone cannot prove that every object remains available.
+With a signed checkpoint, even an unchanged backfill verifies the catalog.
+The writer can reuse verified manifests, but still lists the full history
+before each new commit. Allow for repeated listing costs on large imports.
 For recovery, run `s3-list` on an independent machine with the reader's
 credentials. Each record has a `manifest_id` and a `latest` flag.
 The output includes sensitive source details.
@@ -650,11 +617,10 @@ reducing it, retry the capture. Catalog scans read up to 100,000
 commits and 128 MiB of commit data. Writers refuse new records that would
 exceed either limit. The snapshot index has the same separate limits.
 To continue with a new archive, use a fresh bucket and a new writer data
-directory. Keep independent backups. Conditional
-creation prevents this writer replacing an accepted revision. Storage
-administrators, credentials with overwrite or delete rights and lifecycle
-rules can still remove history. Use separate storage retention controls.
-The native `source publish` command writes a different layout for search.
+directory. Keep independent backups. Conditional creation prevents this
+writer from replacing an accepted revision. Storage administrators,
+credentials with overwrite or delete rights and lifecycle rules can still
+remove history. Use separate storage retention controls.
 
 #### Encrypt a new S3 archive
 
@@ -666,10 +632,16 @@ agentsview source raw s3-keygen archive-keys
 export AGENTSVIEW_S3_KEY_FILE="$PWD/archive-keys/writer.json"
 export AGENTSVIEW_S3_CHECKPOINT="$PWD/archive-keys/history.checkpoint"
 agentsview source raw backfill --s3-bucket example-encrypted --run-id initial \
-  --provider claude --provider codex --format json
+  --allow-full-content --provider claude --provider codex --format json
 ```
 
-Keep these private files separate. Store `recovery.json` offline and transfer
+The command publishes all three key files together. If an older version
+left a partial key set, keep any existing keys safe. Generate a fresh set
+in a new directory for a new bucket. Confirm independent recovery before
+discarding originals.
+
+Use regular files owned by the process user with mode `0600`. Keep these
+private files separate. Store `recovery.json` offline and transfer
 `reader.json` securely to the reading machine. Both can decrypt independently.
 The writer also decrypts to verify uploads and holds the only signing key.
 Anyone with one of these files and bucket read access can recover all sources.
@@ -699,10 +671,11 @@ visible. Local captures, restored files and listing output contain plaintext.
 
 Protect the bucket's `agentsview-raw-mode-v1` marker from replacement and
 deletion. The raw archive commands check it before writing, rejecting a
-mode or key change. Keep other clients and the plaintext `source publish`
-command out of this bucket. For a key change, create a new bucket and key
-set. Keep earlier keys available for earlier revisions. There is no automatic
-migration of plaintext copies or revocation of keys for existing ciphertext.
+mode or key change. Buckets reserved for native transcripts by older
+versions remain incompatible. For a key change, create a new bucket and
+key set. Keep earlier keys available for earlier revisions. There is no
+automatic migration of plaintext copies or revocation of keys for existing
+ciphertext.
 
 #### Push changes automatically and recover a complete set
 
@@ -712,8 +685,29 @@ as launchd can keep it running in the background.
 
 ```bash
 agentsview source raw s3-watch --s3-bucket example-encrypted \
-  --provider claude --provider codex
+  --allow-full-content --provider claude --provider codex
 ```
+
+The first start needs a reachable bucket. On a later restart with the
+same verified destination, the watcher can queue files locally during
+an outage. It checks the destination again before publishing. Keep the
+data directory, queued files and originals until recovery succeeds.
+
+The writer records the first time it sees the local session archive. Keep
+the entire `raw-sync` directory, including `checkpoint.db.archive-required`.
+If a previously observed archive disappears, restore the matching
+`sessions.db` and its deletion policy before retrying. A writer that has
+never seen the archive cannot detect its earlier loss. Before the first
+upload or upgrade, check that you are using the intended profile.
+
+Check `agentsview source raw status` after a restart.
+Inspect `rejected_sources` and `rejections` even if the queue is empty.
+An oversized or excluded source may never enter the queue. Check
+`upload_failures` for access errors or blocked uploads. For a parent
+conflict, stop the writer, preserve its queue and compare the local
+checkpoint with the remote history. Resume with the matching writer
+state. For a full catalog, rotate to a new bucket and data directory.
+Do not delete a checkpoint to force progress.
 
 The watcher captures changed files for the named providers, periodically
 checks for missed changes and retries pending uploads to this destination.
@@ -729,7 +723,7 @@ For a named set of revisions, run a finite capture. Use the returned
 
 ```bash
 agentsview source raw s3-snapshot --s3-bucket example-encrypted \
-  --provider claude --provider codex
+  --allow-full-content --provider claude --provider codex
 agentsview source raw s3-list --s3-bucket example-encrypted --snapshots
 agentsview source raw s3-restore recovered --s3-bucket example-encrypted --snapshot "$snapshot_id"
 ```
@@ -761,6 +755,83 @@ snapshot listing reports recorded inventories and restore checks their
 contents. A later snapshot can omit a removed local source. Earlier
 snapshots and the default restore still retain the archived copy.
 
+#### Search a versioned S3 archive
+
+On the receiving machine, [configure a reader](/docs/configuration/#following-versioned-s3-archives)
+and start the daemon. Claude Code and Codex sessions appear alongside local
+history. A reader named `laptop` adds `laptop~` to session IDs so a local
+session with the same native ID stays separate. The writing machine can be
+offline once it has uploaded the revision.
+
+```bash
+agentsview session search "release notes" --json
+agentsview source raw s3-status
+agentsview source raw s3-status --health
+```
+
+For resume, take `session_id` and `s3_manifest_id` from the **same search
+hit**. Keep that pair together. A background refresh can change the
+indexed revision before you run a second command.
+
+Both status commands read SQLite without contacting the bucket. Use
+`--health` to see the last attempt, last verified catalog and any failure
+stage for each reader. A successful catalog check can still leave some
+sessions behind. Unsupported providers appear separately so a mixed
+bucket can still serve Claude and Codex.
+
+For per-source progress, run `s3-status` without flags. Look under the reader
+name for a source whose `sessions` contains the full ID from search.
+`observed.manifest_id` identifies the newest verified catalog entry.
+`indexed` identifies the newest successfully indexed source revision.
+A missing file, incomplete parse or identity conflict leaves the previous
+search results in place. An empty `indexed` means no revision has succeeded
+yet. A matching pair tells you what completed at the last observation.
+It cannot tell you whether the bucket has changed since.
+
+For a manual pass, stop the local daemon and run
+`agentsview source raw s3-refresh`. This requires the local writer lock.
+It prints counts by reader and returns an error if a refresh failed.
+Other sources can still make progress. The next pass retries unfinished
+work. An unchanged source needs no transcript download unless its parser
+or content settings changed.
+
+Pruning one imported session hides it locally. Other conversations in
+the same file can keep advancing. A retained branch from an earlier
+revision appears under `historical` in status. Deleting a local session
+does not remove its archived file.
+
+To resume, set `id` and `manifest` to the session ID and manifest ID
+from your search hit. Use an existing local checkout.
+
+```bash
+agentsview session materialize "$id" --cwd ./checkout \
+  --expected-manifest "$manifest"
+```
+
+This fetches the exact indexed files, installs them in a separate agent
+home under `<data-dir>/s3-materialized/<reader>/<manifest-id>/` and prints
+a native resume command. Inspect it before running it. You need bucket
+access and any decryption key for this step. Search remains available
+offline. A Claude session needs a native UUID. Archive-only Claude forks
+cannot be installed.
+
+A resumed process can inherit `CLAUDE_CONFIG_DIR` or `CODEX_HOME`.
+Before running local sync, another upload or replica push, restore those
+variables to your original provider homes or use a separate shell.
+AgentsView refuses to ingest a managed home even from a new profile.
+
+If the indexed version changed after selection, the command fails.
+Omit `--expected-manifest` to use the revision indexed when the command
+starts. Neither form substitutes a newer upload or another machine's
+copy. To recover an older revision to a new directory, use
+[`s3-restore --manifest`](#push-raw-history-to-s3) with the recovery
+environment variables. That command uses its own credentials.
+
+The standalone `source publish` command has been removed. For ongoing
+publication use [raw history](#push-raw-history-to-s3) in a fresh bucket.
+Existing [native S3 roots](/docs/configuration/#s3-compatible-session-sources)
+remain readable. There is no automatic conversion between layouts.
+
 #### Keep and evict read-only S3 copies
 
 On macOS and Linux, use a **new, private directory** on a local filesystem
@@ -775,9 +846,12 @@ agentsview source raw s3-cache copies --s3-bucket example-history --manifest "$m
 ```
 
 The first command installs the latest source revisions. The second installs
-one historical revision or brings back an evicted copy. Existing copies stay
-in place. Installing a copy restarts its retention period. Browsing it
-does not. Only AgentsView should write to the cache.
+one historical revision or brings back an evicted copy. Existing copies
+are checked against the original receipt. If a file changed or disappeared,
+preserve any local edits and restore into a separate directory. A new install
+starts its retention period. Rechecking an intact copy keeps its original
+age. Only AgentsView should write to the cache. Use the original endpoint
+spelling when opening a cache created by an older version.
 
 Before eviction, provision a separate storage account with only list and
 read permissions for this bucket. Set `AGENTSVIEW_S3_VERIFY_ACCESS_KEY_ID`,
@@ -808,6 +882,14 @@ preserve edits separately. A local receipt stays behind for each revision.
 This operation leaves the S3 archive, native transcripts and searchable
 SQLite data intact.
 
+#### Protect and recover an independent S3 replica
+
+Run `agentsview source raw s3-protect` on a separate verifier host. Use
+`init` to enroll the bucket, `run` to copy and restore protected versions,
+`status` for offline health checks and `recover DEST` to restore a saved
+record without the primary. See [S3 recovery protection](/docs/s3-protection/)
+for credentials, retention, scheduling and recovery.
+
 #### Reclaim space from standalone originals on a Mac
 
 `s3-evict-native` can remove **original files** for inactive, standalone
@@ -816,11 +898,48 @@ stopping the agent, all other writers and the raw watcher. Keep the writer
 checkpoint, data directory and originals on the same local APFS volume.
 Other platforms can use the managed read-only cache above.
 
-Provide the separate read-only verifier credentials described above.
-Use the original archive endpoint and bucket. Set the reader or recovery
-key for an encrypted archive. For each selected transcript, the command
-checks the writer's acknowledged head against the archive, reconstructs that
-revision in temporary storage and compares its bytes with the local file.
+**Before removing an original, retain a second copy outside the writer's
+control.** `s3-evict-native` reads both archives during removal. Run
+`s3-protect` on a separate host or use a compatible backup system to copy
+changes and verify retention before requesting removal.
+
+1. Give the backup system read access to the primary archive. Have it
+   preserve the original bucket name, object keys and bytes at a second
+   S3 endpoint. Include the root mode marker, full commit history, data
+   objects and snapshot inventories. Keep old objects when the primary
+   loses a file. A recent revision can still depend on older bytes.
+1. Keep replica write and administration credentials off the writing Mac.
+   Use independent retention controls and test a restore with the primary
+   unavailable. Two URLs can point to the same storage. The command cannot
+   confirm account permissions or guarantee future retention.
+1. On the Mac, use the original `AWS_S3_ENDPOINT` and bucket with the
+   read-only verifier settings above. Set `AGENTSVIEW_S3_REPLICA_ENDPOINT`,
+   `AGENTSVIEW_S3_REPLICA_ACCESS_KEY_ID` and
+   `AGENTSVIEW_S3_REPLICA_SECRET_ACCESS_KEY` for a second read-only account.
+   Supply `AGENTSVIEW_S3_REPLICA_SESSION_TOKEN` for temporary credentials.
+   `AGENTSVIEW_S3_REPLICA_REGION` defaults to `AWS_REGION`. The replica must
+   use a different endpoint. Its key ID must differ from the primary
+   verifier ID and the writer ID in `AWS_ACCESS_KEY_ID`, when set.
+1. Native removal requires an encrypted archive. Set
+   `AGENTSVIEW_S3_KEY_FILE` to a reader or recovery key and
+   `AGENTSVIEW_S3_CHECKPOINT` to the current signed checkpoint. Both
+   readers use these files. Signatures bind the original bucket name and
+   object key. The checkpoint must pin the exact selected revision.
+1. Follow the [protection receipt guide](/docs/s3-protection/). Set
+   `AGENTSVIEW_S3_PROTECTION_PUBLIC_KEY` to the trusted policy file
+   containing the verifier's public key and minimum remaining retention.
+   Set `AGENTSVIEW_S3_PROTECTION_RECEIPT` to its signed receipt. Both files
+   must be private and owned by the current user (`chmod 600`). Leave the
+   policy unchanged throughout the run. Keep the signing key off the Mac.
+
+For each eligible transcript, the command checks the writer's acknowledged
+revision against both archives. It reconstructs that exact current revision
+from each endpoint in private temporary storage and verifies the bytes
+against the local file. A preview without a replica or proof of protection
+reports eligible files as `deferred`. Incomplete credentials stop the command.
+If the replica is unavailable or a revision is missing, `--apply` cannot
+remove that file.
+
 Peer-owned sources, incomplete identities, multi-file sessions, shared
 dependencies, branches and unsupported layouts stay on disk. Claude
 requires a matching session UUID and a single chain of native message IDs.
@@ -846,13 +965,17 @@ agentsview source raw s3-evict-native --s3-bucket example-history \
   --manifest "$manifest_id" --apply
 ```
 
-Without `--manifest`, apply considers every eligible original in the
-selected providers. A preview is provisional. Apply checks dependencies
-again, writes a local intent, moves one file to private staging, tests
-macOS busy-file protection and checks the identity and bytes again.
-A writer can create another file at the old name. Rollback refuses to
-overwrite it. Read each result for `removed`, `kept` or `deferred`. An `unresolved`
-result requires local recovery before another apply.
+Without `--manifest`, each apply attempts up to 32 eligible originals.
+A busy file or a failed verification also uses a slot. Repeat the command
+for deferred files or use `--manifest` to select one directly.
+A preview is provisional. Apply checks the protection receipt before
+recovery, after the dependency scan and again just before removing the
+staged file. It writes a local intent, moves one file to private staging,
+tests macOS busy-file protection and checks the identity and bytes again.
+If the receipt expires during staging, the command tries to put the
+original back. It never overwrites a new file at the old name. Read each
+result for `removed`, `kept` or `deferred`. An `unresolved` result requires
+local recovery before another apply.
 Only the selected local file is removed. The command leaves the search
 database and all remote revisions intact. Other local records and indexes
 may still contain session text.
@@ -2925,7 +3048,9 @@ parser upgrade. It reads the current source file.
 transcript with its native companions, a Pi transcript, or a Codex thread with
 its history for an existing local checkout, then prints a resume command. It
 reads the local archive without starting a daemon and finds originals in
-configured local roots, remote mirrors, or configured S3 roots. Claude and
+configured local roots, remote mirrors, or configured S3 roots. For a
+[versioned S3 archive](#search-a-versioned-s3-archive), the indexed revision
+determines the source and `--expected-manifest` pins a selection. Claude and
 Codex also support configured archive snapshots (`[[archive_sources]]` with
 `snapshot` and `repository`), the local retained archive, and configured
 directory attachments that own the session; Pi has no retained captures and

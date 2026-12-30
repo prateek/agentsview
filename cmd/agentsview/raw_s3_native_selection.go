@@ -6,13 +6,13 @@ import (
 	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/nativeevict"
 	"go.kenn.io/agentsview/internal/parser"
-	"go.kenn.io/agentsview/internal/raws3"
+	"go.kenn.io/agentsview/internal/rawselection"
 )
 
 type nativeCandidate = nativeevict.Candidate
 
-func selectNativeFiles(ctx context.Context, appCfg config.Config, providers []string, deviceID string, revisions []raws3.Revision) ([]nativeCandidate, error) {
-	selected, err := selectRawSyncBackfillProviders(appCfg, providers)
+func selectNativeFiles(ctx context.Context, appCfg config.Config, providers []string, selector *nativeevict.Selector, target string) ([]nativeCandidate, error) {
+	selected, err := rawselection.Backfill(ctx, appCfg, providers)
 	if err != nil {
 		return nil, err
 	}
@@ -20,5 +20,5 @@ func selectNativeFiles(ctx context.Context, appCfg config.Config, providers []st
 	for i, p := range selected {
 		sources[i] = p.Provider
 	}
-	return nativeevict.Select(ctx, appCfg, sources, rawSyncCheckpointPath(appCfg.DataDir), deviceID, revisions)
+	return selector.Select(ctx, appCfg, sources, target)
 }

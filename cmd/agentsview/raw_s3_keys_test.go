@@ -26,7 +26,4 @@ func TestRawS3RejectsPlaintextFallback(t *testing.T) {
 	t.Setenv(rawS3Checkpoint, "")
 	_, _, err = openRawS3(t.Context(), "bucket", false)
 	require.ErrorContains(t, err, "AGENTSVIEW_S3_CHECKPOINT")
-	cmd := newSourcePublishCommand()
-	cmd.SetArgs([]string{"session", "--to", "s3://bucket/writer/raw/claude"})
-	require.ErrorContains(t, cmd.ExecuteContext(t.Context()), "uploads plaintext")
 }

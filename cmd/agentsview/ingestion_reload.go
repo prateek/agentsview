@@ -18,6 +18,7 @@ import (
 	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/db"
 	"go.kenn.io/agentsview/internal/parser"
+	"go.kenn.io/agentsview/internal/s3reader"
 	"go.kenn.io/agentsview/internal/server"
 	agentsync "go.kenn.io/agentsview/internal/sync"
 )
@@ -80,6 +81,11 @@ type daemonIngestion struct {
 	paused bool
 	// pending marks an archive that has not yet synced what a pause collected.
 	pending bool
+	// s3Wake releases due pollers together. Each missed subscription has
+	// one completion channel in s3Pending. A nil entry records a failure
+	// until its normal retry succeeds, without keeping readers waiting.
+	s3Wake    chan struct{}
+	s3Pending map[string]chan struct{}
 	// sourcesChangedAt is when a settings reload last changed the session
 	// sources. A replacement watcher sees only later changes, so sessions
 	// already under a newly added root wait for a full pass.
@@ -157,6 +163,7 @@ func newDaemonIngestionDeferred(
 		load:          load,
 		readHold:      readLiveHold,
 		catchupBudget: ingestionWaitBudget,
+		s3Pending:     make(map[string]chan struct{}),
 	}
 	d.cfg.Store(&cfg)
 	return d
@@ -378,7 +385,38 @@ func (d *daemonIngestion) Active() bool {
 func (d *daemonIngestion) Pending() bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.pending
+	return d.pending || len(d.s3Pending) != 0
+}
+
+// S3Ready registers the obligation under the same lock that ends the pause.
+func (d *daemonIngestion) S3Ready(name string) <-chan struct{} {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.paused {
+		return nil
+	}
+	if d.s3Wake == nil {
+		d.s3Wake = make(chan struct{})
+	}
+	if d.s3Pending[name] == nil {
+		d.s3Pending[name] = make(chan struct{})
+	}
+	return d.s3Wake
+}
+
+// S3Finished lets a wake share the poller's attempt instead of starting a
+// second scan or overriding the poller's failure backoff.
+func (d *daemonIngestion) S3Finished(name string, success bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if done := d.s3Pending[name]; done != nil {
+		close(done)
+	}
+	if success {
+		delete(d.s3Pending, name)
+	} else {
+		d.s3Pending[name] = nil
+	}
 }
 
 // setScheduled installs the periodic pass that a pause may owe.
@@ -448,7 +486,7 @@ func (d *daemonIngestion) EnsureFresh(ctx context.Context) bool {
 		})
 	}
 	d.extendReadHoldLocked()
-	if done == nil {
+	if done == nil && len(d.s3Pending) == 0 {
 		d.mu.Unlock()
 		finish()
 		return true
@@ -463,12 +501,31 @@ func (d *daemonIngestion) EnsureFresh(ctx context.Context) bool {
 	}
 	waitCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
-	select {
-	case <-waitCtx.Done():
-		return false
-	case <-done:
-		return !d.Pending()
+	if done != nil {
+		select {
+		case <-waitCtx.Done():
+			return false
+		case <-done:
+		}
 	}
+	// A poll can fall due after catch-up starts but before it unpauses
+	// collection. Snapshot its completion only after that transition.
+	d.mu.Lock()
+	var waits []chan struct{}
+	for _, complete := range d.s3Pending {
+		if complete != nil {
+			waits = append(waits, complete)
+		}
+	}
+	d.mu.Unlock()
+	for _, complete := range waits {
+		select {
+		case <-waitCtx.Done():
+			return false
+		case <-complete:
+		}
+	}
+	return !d.Pending()
 }
 
 // RefreshSessionDuringStartupCatchup refreshes a session until startup and the
@@ -582,6 +639,10 @@ func (d *daemonIngestion) releaseReadHoldLocked() {
 // closed until startup has opened it.
 func (d *daemonIngestion) endPauseLocked() {
 	d.paused = false
+	if d.s3Wake != nil {
+		close(d.s3Wake)
+		d.s3Wake = nil
+	}
 	if d.dispatchOpen && d.watchers != nil {
 		d.watchers.openDispatch()
 	}
@@ -726,10 +787,18 @@ func (d *daemonIngestion) fullPassCovers(ctx context.Context, changedAt time.Tim
 		!d.engine.LastSyncFinishedAt(ctx).Before(started)
 }
 
+func (d *daemonIngestion) loadProviders(ctx context.Context) (config.Config, error) {
+	next, err := d.load()
+	if err != nil {
+		return config.Config{}, err
+	}
+	return s3reader.ReloadProviders(ctx, d.Config(), next)
+}
+
 // ReloadProviders validates saved settings now and applies the latest settings
 // in the background, so a save does not wait for a sync.
-func (d *daemonIngestion) ReloadProviders(context.Context) (config.Config, error) {
-	cfg, err := d.load()
+func (d *daemonIngestion) ReloadProviders(ctx context.Context) (config.Config, error) {
+	cfg, err := d.loadProviders(ctx)
 	if err != nil {
 		return config.Config{}, err
 	}
@@ -770,7 +839,7 @@ func (d *daemonIngestion) applySaved() {
 	if d.ctx.Err() != nil {
 		return
 	}
-	next, err := d.load()
+	next, err := d.loadProviders(d.ctx)
 	if err != nil {
 		log.Printf("reload session provider settings: %v", err)
 		return
