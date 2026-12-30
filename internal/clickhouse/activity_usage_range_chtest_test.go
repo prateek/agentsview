@@ -13,6 +13,17 @@ import (
 	"go.kenn.io/agentsview/internal/db"
 )
 
+func partialActivityQuery(t *testing.T) activity.Query {
+	t.Helper()
+	now := time.Date(2026, 1, 20, 12, 0, 0, 0, time.UTC)
+	q, err := activity.ResolveQuery(activity.QueryInput{
+		Preset: "custom", From: "2026-01-01T00:00:00Z", To: "2026-02-01T00:00:00Z", Timezone: "UTC",
+	}, now)
+	require.NoError(t, err)
+	require.True(t, q.Partial)
+	return q
+}
+
 // A range still in progress keeps its usage sums until a push: a later
 // report, even one whose effective end has moved past rows no session
 // holds, reads no usage again. After a push its report reads again and
@@ -72,12 +83,7 @@ func TestPartialActivityUsageKeptUntilPush(t *testing.T) {
 	_, err = store.DB().ExecContext(ctx, "SYSTEM WAIT VIEW prepare_usage")
 	require.NoError(t, err)
 
-	now := time.Now()
-	q, err := activity.ResolveQuery(activity.QueryInput{
-		Preset: "custom", From: "2026-01-01T00:00:00Z", To: now.AddDate(0, 0, 2).UTC().Format(time.RFC3339), Timezone: "UTC",
-	}, now)
-	require.NoError(t, err)
-	require.True(t, q.Partial)
+	q := partialActivityQuery(t)
 	filtered := db.AnalyticsFilter{Timezone: "UTC", Project: "range"}
 	everything := db.AnalyticsFilter{Timezone: "UTC"}
 	requireParity := func(label string, q activity.Query) {
@@ -174,11 +180,7 @@ func TestHostWithoutSnapshotsIsReadRaw(t *testing.T) {
 	day, err := activity.ResolveQuery(activity.QueryInput{Preset: "day", Date: "2026-01-10", Timezone: "UTC"},
 		time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC))
 	require.NoError(t, err)
-	now := time.Now()
-	partial, err := activity.ResolveQuery(activity.QueryInput{
-		Preset: "custom", From: "2026-01-01T00:00:00Z", To: now.AddDate(0, 0, 2).UTC().Format(time.RFC3339), Timezone: "UTC",
-	}, now)
-	require.NoError(t, err)
+	partial := partialActivityQuery(t)
 	filter := db.AnalyticsFilter{Timezone: "UTC", IncludeSubagents: true}
 	usageFilter := db.UsageFilter{Timezone: "UTC", Breakdowns: true}
 	type reads struct {
