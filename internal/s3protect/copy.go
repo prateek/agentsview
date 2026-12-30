@@ -238,56 +238,24 @@ func (j job) replicate(ctx context.Context, c raws3.Coverage, from map[string]sl
 	if err := j.readBack(ctx, objects, to, prior); err != nil {
 		return rec, nil, err
 	}
-	// Check the first version on an empty target before sending a single
-	// payload. An unlocked bucket can otherwise accept a whole backup.
 	if len(to) == 0 {
 		if len(missing) == 0 || missing[0] != s3layout.ModeKey {
 			return rec, nil, errors.New("missing root mode marker")
 		}
-		if err := j.writer.create(ctx, s3layout.ModeKey, objectPath(dir, s3layout.ModeKey), from[s3layout.ModeKey].Size); err != nil {
-			return rec, nil, fmt.Errorf("replica marker: %w", err)
-		}
-		res.Uploaded++
-		to, err = j.target.list(ctx, true)
-		if err != nil {
-			return rec, nil, err
-		}
-		if len(to) != 1 || to[s3layout.ModeKey].Size != from[s3layout.ModeKey].Size {
-			return rec, nil, errors.New("unexpected first publication")
-		}
-		if err := j.readBack(ctx, objects, to, prior); err != nil {
-			return rec, nil, err
-		}
-		missing = missing[1:]
 	} else if _, found := to[s3layout.ModeKey]; !found {
 		return rec, nil, errors.New("refusing to adopt a replica without its original mode marker")
 	}
-	for _, k := range missing {
-		if err := j.writer.create(ctx, k, objectPath(dir, k), from[k].Size); err != nil {
-			return rec, nil, fmt.Errorf("replica: %w", err)
+	// Existing versions keep their locks even if the bucket default was
+	// disabled. Verify one new version before sending the rest of the batch.
+	if len(missing) > 1 {
+		to, err = j.publishVersions(ctx, missing[:1], objects, to, res)
+		if err != nil {
+			return rec, nil, err
 		}
-		res.Uploaded++
+		missing = missing[1:]
 	}
-	versions, err := j.target.list(ctx, true)
+	versions, err := j.publishVersions(ctx, missing, objects, to, res)
 	if err != nil {
-		return rec, nil, fmt.Errorf("list after publication: %w", err)
-	}
-	if len(versions) != len(objects) {
-		return rec, nil, errors.New("incomplete replica publication")
-	}
-	for k, v := range to {
-		if versions[k] != v {
-			return rec, nil, errors.New("replica changed during publication")
-		}
-	}
-	added := make(map[string]slot, len(missing))
-	for _, k := range missing {
-		if versions[k].Size != from[k].Size {
-			return rec, nil, errors.New("replica publication size mismatch")
-		}
-		added[k] = versions[k]
-	}
-	if err := j.readBack(ctx, objects, added, prior); err != nil {
 		return rec, nil, err
 	}
 	sizes := make(map[string]int64, len(objects))
@@ -303,6 +271,39 @@ func (j job) replicate(ctx context.Context, c raws3.Coverage, from map[string]sl
 	}
 	rec.inventory = inventory{Bucket: j.Bucket, Endpoint: j.Replica, Checkpoint: c.CheckpointSHA256, Objects: objects}
 	return rec, versions, nil
+}
+
+func (j job) publishVersions(ctx context.Context, keys []string, objects map[string]pin, before map[string]slot, res *Result) (map[string]slot, error) {
+	dir := filepath.Join(j.stage, "source")
+	for _, k := range keys {
+		if err := j.writer.create(ctx, k, objectPath(dir, k), objects[k].Size); err != nil {
+			return nil, fmt.Errorf("replica: %w", err)
+		}
+		res.Uploaded++
+	}
+	versions, err := j.target.list(ctx, true)
+	if err != nil {
+		return nil, fmt.Errorf("list after publication: %w", err)
+	}
+	if len(versions) != len(before)+len(keys) {
+		return nil, errors.New("incomplete replica publication")
+	}
+	for k, v := range before {
+		if versions[k] != v {
+			return nil, errors.New("replica changed during publication")
+		}
+	}
+	added := make(map[string]slot, len(keys))
+	for _, k := range keys {
+		if versions[k].Size != objects[k].Size {
+			return nil, errors.New("replica publication size mismatch")
+		}
+		added[k] = versions[k]
+	}
+	if err := j.readBack(ctx, objects, added, nil); err != nil {
+		return nil, err
+	}
+	return versions, nil
 }
 
 func stable(ctx context.Context, r reader, versions bool, prior map[string]slot) error {

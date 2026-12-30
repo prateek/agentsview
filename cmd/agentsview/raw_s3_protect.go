@@ -54,7 +54,7 @@ func newRawS3Protect() *cobra.Command {
 			defer stop()
 			ctx, cancel := context.WithTimeout(parent, timeout)
 			defer cancel()
-			key, checkpoint := os.Getenv(rawS3KeyFile), os.Getenv(rawS3Checkpoint)
+			key := os.Getenv(rawS3KeyFile)
 			src, dst := os.Getenv("AWS_S3_ENDPOINT"), os.Getenv("AGENTSVIEW_S3_REPLICA_ENDPOINT")
 			region := os.Getenv("AGENTSVIEW_S3_REPLICA_REGION")
 			if region == "" {
@@ -78,9 +78,14 @@ func newRawS3Protect() *cobra.Command {
 			}
 			var result s3protect.Result
 			var err error
-			if c == status {
+			checkpoint, hasCheckpoint := os.LookupEnv(rawS3Checkpoint)
+			switch {
+			case c == status && hasCheckpoint && checkpoint == "":
+				result.Stage = "configuration"
+				err = errors.New("AGENTSVIEW_S3_CHECKPOINT must name a local file")
+			case c == status:
 				result, err = s3protect.Status(ctx, dir, checkpoint, warnBefore)
-			} else {
+			default:
 				result, err = s3protect.Run(ctx, s3protect.Options{
 					Dir: dir, Checkpoint: checkpoint, Key: key, Insecure: insecure, MaxBytes: limit,
 					Primary: protectionAccount("AGENTSVIEW_S3_VERIFY_", src, os.Getenv("AWS_REGION")),

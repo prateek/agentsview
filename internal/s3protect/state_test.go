@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -163,6 +164,72 @@ func TestProtectedCopyPlan(t *testing.T) {
 	_, _, err = planCopy(t.Context(), dir, keys, source, to, old)
 	require.ErrorContains(t, err, "changed")
 	require.Error(t, checkCapacity(source, 5))
+}
+
+type retentionReplica struct {
+	versions map[string]slot
+	unlocked string
+	created  []string
+	fetched  []string
+}
+
+func (r *retentionReplica) list(context.Context, bool) (map[string]slot, error) {
+	return maps.Clone(r.versions), nil
+}
+
+func (r *retentionReplica) create(_ context.Context, key, _ string, size int64) error {
+	r.created = append(r.created, key)
+	r.versions[key] = slot{Size: size, Version: "new"}
+	return nil
+}
+
+func (r *retentionReplica) fetch(_ context.Context, key string, _ slot, path string) (time.Time, error) {
+	r.fetched = append(r.fetched, key)
+	if key == r.unlocked {
+		return time.Time{}, errors.New("missing COMPLIANCE retention")
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return time.Time{}, err
+	}
+	return time.Now().Add(2 * time.Hour), os.WriteFile(path, []byte("abc"), 0o600)
+}
+
+func TestReplicaChecksFirstNewVersionBeforeRestOfBatch(t *testing.T) {
+	t.Parallel()
+	object := raws3.EncryptedPrefix + "/objects/" + strings.Repeat("a", 64)
+	commit := raws3.EncryptedPrefix + "/commits/" + strings.Repeat("b", 64) + "/00000000000000000001"
+	for _, tc := range []struct {
+		name     string
+		unlocked string
+		want     []string
+	}{
+		{"empty replica", s3layout.ModeKey, []string{s3layout.ModeKey}},
+		{"defaults disabled after initial copy", object, []string{object}},
+		{"later version still checked", commit, []string{object, commit}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			replica := &retentionReplica{versions: map[string]slot{}, unlocked: tc.unlocked}
+			if tc.unlocked != s3layout.ModeKey {
+				replica.versions[s3layout.ModeKey] = slot{Size: 3, Version: "old"}
+			}
+			j := job{stage: t.TempDir(), target: replica, writer: replica, policy: Policy{MinimumRemaining: 3600}}
+			c := raws3.Coverage{Keys: []string{commit, object, s3layout.ModeKey}}
+			source := map[string]slot{}
+			for _, k := range c.Keys {
+				path := objectPath(filepath.Join(j.stage, "source"), k)
+				require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+				require.NoError(t, os.WriteFile(path, []byte("abc"), 0o600))
+				source[k] = slot{Size: 3}
+			}
+			var res Result
+			_, _, err := j.replicate(t.Context(), c, source, nil, &res)
+			require.ErrorContains(t, err, "missing COMPLIANCE retention")
+			require.Equal(t, tc.want, replica.created)
+			require.Equal(t, len(tc.want), res.Uploaded)
+			require.Equal(t, []string{s3layout.ModeKey, object, commit}[:len(replica.versions)], replica.fetched)
+		})
+	}
 }
 
 type versionFixture struct{ called int }
