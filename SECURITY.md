@@ -181,9 +181,12 @@ Each of these is off until you configure or run it.
   replacement. Configure client-side encryption before the first upload. Keep
   recovery keys and a trusted checkpoint separate from the bucket. Local
   captures and restored files remain readable. Use a trusted HTTPS endpoint
-  without redirects. The storage client can follow redirects on reads. Native
-  eviction requires explicit `--apply` and removes eligible local files only.
-  Independent storage retention controls are still necessary. See
+  without redirects. The storage client can follow redirects on reads.
+  Removing an original requires `--apply --accept-single-copy`. AgentsView
+  restores the exact revision from the encrypted bucket and checks it against
+  the local file. That bucket may then hold the only copy. AgentsView does not
+  enforce retention. Losing the archive or all its decryption keys can make
+  recovery impossible. See
   [Push raw history to S3](docs/commands.md#push-raw-history-to-s3).
 - **S3 archive readers.** Each configured reader periodically lists a bucket and
   downloads original sessions for local indexing. Use read-only storage

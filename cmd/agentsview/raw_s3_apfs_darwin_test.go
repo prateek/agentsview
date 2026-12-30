@@ -89,7 +89,8 @@ func TestNativeRecoveryWithoutStorage(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(journal, "original"), []byte("synthetic"), 0o600))
 	t.Setenv(rawS3KeyFile, "unavailable")
 	t.Setenv("AWS_S3_ENDPOINT", "")
-	t.Setenv("AGENTSVIEW_S3_REPLICA_ENDPOINT", "invalid")
+	t.Setenv(rawS3Checkpoint, "")
+	t.Setenv("AGENTSVIEW_S3_VERIFY_ACCESS_KEY_ID", "")
 	out, err := executeCommand(newRawS3EvictNative(), "--recover")
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"reconciled":true}`, out)
@@ -99,24 +100,39 @@ func TestNativeRecoveryWithoutStorage(t *testing.T) {
 	assert.Equal(t, "synthetic", string(recovered))
 }
 
-func TestNativeApplyRequiresProtection(t *testing.T) {
-	dbPath := rawSyncCheckpointPath(testDataDir(t))
-	require.NoError(t, os.Mkdir(filepath.Dir(dbPath), 0o700))
-	require.NoError(t, os.WriteFile(dbPath, nil, 0o600))
-	args := []string{"--apply", "--s3-bucket", "example-archive", "--provider", "claude"}
-	t.Setenv(rawS3KeyFile, "")
-	t.Setenv(rawS3Checkpoint, "")
-	t.Setenv("AGENTSVIEW_S3_PROTECTION_RECEIPT", "")
-	t.Setenv("AGENTSVIEW_S3_PROTECTION_PUBLIC_KEY", "")
-	_, err := executeCommand(newRawS3EvictNative(), args...)
-	require.ErrorContains(t, err, "encrypted archive")
-	t.Setenv(rawS3KeyFile, "reader.json")
-	_, err = executeCommand(newRawS3EvictNative(), args...)
-	require.ErrorContains(t, err, "AGENTSVIEW_S3_CHECKPOINT")
-	t.Setenv(rawS3Checkpoint, "history.checkpoint")
-	_, err = executeCommand(newRawS3EvictNative(), args...)
-	require.ErrorContains(t, err, "AGENTSVIEW_S3_PROTECTION_RECEIPT")
-	t.Setenv("AGENTSVIEW_S3_PROTECTION_RECEIPT", "receipt.json")
-	_, err = executeCommand(newRawS3EvictNative(), args...)
-	require.ErrorContains(t, err, "AGENTSVIEW_S3_PROTECTION_PUBLIC_KEY")
+func TestNativeEvictionRequiresEncryptedArchiveAndVerifier(t *testing.T) {
+	for _, mode := range []string{"preview", "apply"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := testDataDir(t)
+			dbPath := rawSyncCheckpointPath(dir)
+			require.NoError(t, os.Mkdir(filepath.Dir(dbPath), 0o700))
+			require.NoError(t, os.WriteFile(dbPath, nil, 0o600))
+			args := []string{"--s3-bucket", "example-archive", "--provider", "claude"}
+			if mode == "apply" {
+				args = append(args, "--apply", "--accept-single-copy")
+			}
+			t.Setenv("AWS_S3_ENDPOINT", "")
+			t.Setenv("AWS_ACCESS_KEY_ID", "synthetic-writer")
+			t.Setenv("AGENTSVIEW_S3_VERIFY_ACCESS_KEY_ID", "")
+			t.Setenv("AGENTSVIEW_S3_VERIFY_SECRET_ACCESS_KEY", "")
+			t.Setenv(rawS3KeyFile, "")
+			t.Setenv(rawS3Checkpoint, filepath.Join(dir, "history.checkpoint"))
+			_, err := executeCommand(newRawS3EvictNative(), args...)
+			require.ErrorContains(t, err, "AGENTSVIEW_S3_KEY_FILE")
+			t.Setenv(rawS3KeyFile, filepath.Join(dir, "reader.json"))
+			t.Setenv(rawS3Checkpoint, "")
+			_, err = executeCommand(newRawS3EvictNative(), args...)
+			require.ErrorContains(t, err, "AGENTSVIEW_S3_CHECKPOINT")
+			t.Setenv(rawS3Checkpoint, filepath.Join(dir, "history.checkpoint"))
+			_, err = executeCommand(newRawS3EvictNative(), args...)
+			require.ErrorContains(t, err, "AGENTSVIEW_S3_VERIFY_ACCESS_KEY_ID")
+			t.Setenv("AGENTSVIEW_S3_VERIFY_ACCESS_KEY_ID", "synthetic-writer")
+			t.Setenv("AGENTSVIEW_S3_VERIFY_SECRET_ACCESS_KEY", "synthetic-secret")
+			_, err = executeCommand(newRawS3EvictNative(), args...)
+			require.ErrorContains(t, err, "distinct")
+			if mode == "preview" {
+				assert.NoDirExists(t, filepath.Join(dir, "s3-native-eviction"))
+			}
+		})
+	}
 }

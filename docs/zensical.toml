@@ -49,7 +49,6 @@ nav = [
     {"PostgreSQL Sync" = "pg-sync.md"},
     {"ClickHouse Sync" = "clickhouse-sync.md"},
     {"Hosted Raw Sync" = "hosted-raw-sync.md"},
-    {"S3 Recovery Protection" = "s3-protection.md"},
     {"Filesystem Session Sync" = "filesystem-sync.md"},
     {"Artifact Folder Sync" = "artifact-sync.md"},
   ]},

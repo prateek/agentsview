@@ -165,10 +165,10 @@ func (dst nativeEntry) discard(ctx context.Context, sourceDir int, original unix
 	if err != nil || !sameNative(now, original) {
 		return errNativeChanged
 	}
-	// The receipt can expire while the transcript is being hashed or synced.
-	// Check local proof again, then confirm that the staged inode stayed put.
+	// The archive may have advanced while the transcript was being hashed.
+	// Recheck the signed head, then confirm that the staged inode stayed put.
 	if err := recheck(ctx); err != nil {
-		return fmt.Errorf("%w: %w", errProtectionChanged, err)
+		return fmt.Errorf("%w: %w", errArchiveChanged, err)
 	}
 	var final unix.Stat_t
 	if unix.Fstatat(dst.dir, dst.name, &final, unix.AT_SYMLINK_NOFOLLOW) != nil ||

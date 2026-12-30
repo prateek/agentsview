@@ -1,5 +1,5 @@
 ---
-last_edited: 2026-12-29
+last_edited: 2026-12-30
 title: CLI Reference
 description: All AgentsView commands, flags, and environment variables
 ---
@@ -656,9 +656,11 @@ agentsview source raw s3-list --s3-bucket example-encrypted
 agentsview source raw s3-restore recovered --s3-bucket example-encrypted
 ```
 
-The optional checkpoint must start with an empty archive. It pins each
-source's last accepted generation outside the bucket. Keep it backed up
-separately and refresh the reader's copy after uploads. With it enabled,
+The checkpoint is optional for ordinary recovery and required for
+[removing originals](#reclaim-space-from-standalone-originals-on-a-mac).
+Enable it when the archive is empty. It pins each source's last accepted
+generation outside the bucket. Keep it backed up separately and refresh
+the reader's copy after uploads. With it enabled,
 each commit checks the full catalog. A missing or invalid pin stops recovery.
 Without a current pin, a complete but older history can go undetected.
 
@@ -853,11 +855,11 @@ starts its retention period. Rechecking an intact copy keeps its original
 age. Only AgentsView should write to the cache. Use the original endpoint
 spelling when opening a cache created by an older version.
 
-Before eviction, provision a separate storage account with only list and
-read permissions for this bucket. Set `AGENTSVIEW_S3_VERIFY_ACCESS_KEY_ID`,
+Before eviction, create separate credentials with only list and read
+permissions for this bucket. Set `AGENTSVIEW_S3_VERIFY_ACCESS_KEY_ID`,
 `AGENTSVIEW_S3_VERIFY_SECRET_ACCESS_KEY` and, for temporary credentials,
 `AGENTSVIEW_S3_VERIFY_SESSION_TOKEN`. AgentsView rejects a verifier ID
-equal to the current `AWS_ACCESS_KEY_ID`. Review the account permissions
+equal to the current `AWS_ACCESS_KEY_ID`. Review the permissions
 with your storage provider. For encrypted archives, set
 `AGENTSVIEW_S3_KEY_FILE` to the reader or recovery key.
 
@@ -882,63 +884,32 @@ preserve edits separately. A local receipt stays behind for each revision.
 This operation leaves the S3 archive, native transcripts and searchable
 SQLite data intact.
 
-#### Protect and recover an independent S3 replica
-
-Run `agentsview source raw s3-protect` on a separate verifier host. Use
-`init` to enroll the bucket, `run` to copy and restore protected versions,
-`status` for offline health checks and `recover DEST` to restore a saved
-record without the primary. See [S3 recovery protection](/docs/s3-protection/)
-for credentials, retention, scheduling and recovery.
-
 #### Reclaim space from standalone originals on a Mac
 
 `s3-evict-native` can remove **original files** for inactive, standalone
 Claude and Codex sessions. Use it only on the original writing Mac after
 stopping the agent, all other writers and the raw watcher. Keep the writer
-checkpoint, data directory and originals on the same local APFS volume.
+database (`raw-sync/checkpoint.db`), data directory and originals on the
+same local APFS volume.
 Other platforms can use the managed read-only cache above.
 
-**Before removing an original, retain a second copy outside the writer's
-control.** `s3-evict-native` reads both archives during removal. Run
-`s3-protect` on a separate host or use a compatible backup system to copy
-changes and verify retention before requesting removal.
+**After removal, the encrypted bucket may hold your only copy.** A restore
+checks that the transcript is recoverable now. AgentsView does not check
+or enforce retention. If the archive or all its decryption keys are lost,
+you may lose the transcript permanently. Keep a recovery key and the latest
+signed checkpoint outside the bucket.
 
-1. Give the backup system read access to the primary archive. Have it
-   preserve the original bucket name, object keys and bytes at a second
-   S3 endpoint. Include the root mode marker, full commit history, data
-   objects and snapshot inventories. Keep old objects when the primary
-   loses a file. A recent revision can still depend on older bytes.
-1. Keep replica write and administration credentials off the writing Mac.
-   Use independent retention controls and test a restore with the primary
-   unavailable. Two URLs can point to the same storage. The command cannot
-   confirm account permissions or guarantee future retention.
-1. On the Mac, use the original `AWS_S3_ENDPOINT` and bucket with the
-   read-only verifier settings above. Set `AGENTSVIEW_S3_REPLICA_ENDPOINT`,
-   `AGENTSVIEW_S3_REPLICA_ACCESS_KEY_ID` and
-   `AGENTSVIEW_S3_REPLICA_SECRET_ACCESS_KEY` for a second read-only account.
-   Supply `AGENTSVIEW_S3_REPLICA_SESSION_TOKEN` for temporary credentials.
-   `AGENTSVIEW_S3_REPLICA_REGION` defaults to `AWS_REGION`. The replica must
-   use a different endpoint. Its key ID must differ from the primary
-   verifier ID and the writer ID in `AWS_ACCESS_KEY_ID`, when set.
-1. Native removal requires an encrypted archive. Set
-   `AGENTSVIEW_S3_KEY_FILE` to a reader or recovery key and
-   `AGENTSVIEW_S3_CHECKPOINT` to the current signed checkpoint. Both
-   readers use these files. Signatures bind the original bucket name and
-   object key. The checkpoint must pin the exact selected revision.
-1. Follow the [protection receipt guide](/docs/s3-protection/). Set
-   `AGENTSVIEW_S3_PROTECTION_PUBLIC_KEY` to the trusted policy file
-   containing the verifier's public key and minimum remaining retention.
-   Set `AGENTSVIEW_S3_PROTECTION_RECEIPT` to its signed receipt. Both files
-   must be private and owned by the current user (`chmod 600`). Leave the
-   policy unchanged throughout the run. Keep the signing key off the Mac.
+Use the original `AWS_S3_ENDPOINT` and bucket. Set up the
+[read-only verification credentials](#keep-and-evict-read-only-s3-copies)
+for that same bucket. Set `AGENTSVIEW_S3_KEY_FILE` to a reader or recovery
+key and `AGENTSVIEW_S3_CHECKPOINT` to the writer's latest signed checkpoint.
+The checkpoint must pin the exact current revision of the source.
 
-For each eligible transcript, the command checks the writer's acknowledged
-revision against both archives. It reconstructs that exact current revision
-from each endpoint in private temporary storage and verifies the bytes
-against the local file. A preview without a replica or proof of protection
-reports eligible files as `deferred`. Incomplete credentials stop the command.
-If the replica is unavailable or a revision is missing, `--apply` cannot
-remove that file.
+Both preview and apply restore each eligible revision from the bucket
+into a fresh private directory. AgentsView checks the current revision
+against the writer's database and signed checkpoint, then compares the
+restored bytes with the local transcript. Allow room for the largest
+transcript.
 
 Peer-owned sources, incomplete identities, multi-file sessions, shared
 dependencies, branches and unsupported layouts stay on disk. Claude
@@ -952,30 +923,36 @@ Start with a preview. Protect specific current revisions with repeated
 starts a new retention period, even if its modification time is old.
 
 ```bash
-agentsview source raw s3-evict-native --s3-bucket example-history \
+agentsview source raw s3-evict-native --s3-bucket example-encrypted \
   --provider claude --provider codex --older-than 720h
 ```
 
 Inspect the JSON result. For a first removal, choose one eligible
-`manifest_id`. Repeat the same age and provider selection on apply.
+`manifest_id`. Repeat the age, provider and `--keep` flags on apply.
+Every removal requires both `--apply` and `--accept-single-copy`. An older
+script using `--apply` alone stops without removing an original. Omit
+both flags for preview and offline recovery.
 
 ```bash
-agentsview source raw s3-evict-native --s3-bucket example-history \
+agentsview source raw s3-evict-native --s3-bucket example-encrypted \
   --provider claude --provider codex --older-than 720h \
-  --manifest "$manifest_id" --apply
+  --manifest "$manifest_id" --apply --accept-single-copy
 ```
 
 Without `--manifest`, each apply attempts up to 32 eligible originals.
 A busy file or a failed verification also uses a slot. Repeat the command
 for deferred files or use `--manifest` to select one directly.
-A preview is provisional. Apply checks the protection receipt before
-recovery, after the dependency scan and again just before removing the
-staged file. It writes a local intent, moves one file to private staging,
-tests macOS busy-file protection and checks the identity and bytes again.
-If the receipt expires during staging, the command tries to put the
-original back. It never overwrites a new file at the old name. Read each
-result for `removed`, `kept` or `deferred`. An `unresolved` result requires
-local recovery before another apply.
+
+Apply repeats verification and scans for new dependencies before moving
+each file. It records a local intent, moves the file to private staging,
+checks whether macOS reports it as busy and verifies its identity and
+bytes again. Just before removal, it rechecks the bucket's mode marker,
+the source's latest signed revision and the signed checkpoint. If a check
+fails in staging, AgentsView tries to put the original back without
+overwriting a new file at the old name.
+
+Read each result for `removed`, `kept` or `deferred`. An `unresolved`
+result requires local recovery before another apply.
 Only the selected local file is removed. The command leaves the search
 database and all remote revisions intact. Other local records and indexes
 may still contain session text.
@@ -988,6 +965,12 @@ is free. If the name is occupied, preserve both files and inspect
 `s3-native-eviction/original` and `intent.json` in the data directory.
 If removal already completed, use the recorded manifest ID with
 `s3-restore` in a new directory to recover the bytes.
+
+If you previously used `s3-protect`, keep your original binary, signed
+inventory, policy, recovery key and access to the replica versions.
+Use `s3-protect recover` from that build (for example, `615633b2b`) with
+its recovery guide. The current `s3-restore` command reads the archive
+directly and cannot select object versions from those records.
 
 ______________________________________________________________________
 
