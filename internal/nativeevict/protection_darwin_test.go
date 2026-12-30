@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.kenn.io/agentsview/internal/s3protect"
 )
 
 func TestRemovalTrustAnchorCannotChangeDuringApply(t *testing.T) {
@@ -19,7 +20,7 @@ func TestRemovalTrustAnchorCannotChangeDuringApply(t *testing.T) {
 	p := Protection{PublicKeyPath: filepath.Join(dir, "policy.json")}
 	write := func(minimum int64) {
 		t.Helper()
-		data, err := json.Marshal(retentionPolicy{PublicKey: pub, MinimumRemaining: minimum})
+		data, err := json.Marshal(s3protect.Policy{PublicKey: pub, MinimumRemaining: minimum})
 		require.NoError(t, err)
 		require.NoError(t, os.WriteFile(p.PublicKeyPath, data, 0o600))
 	}
@@ -39,9 +40,9 @@ func TestRemovalTrustAnchorCannotChangeDuringApply(t *testing.T) {
 	link := filepath.Join(dir, "link")
 	require.NoError(t, os.Chmod(p.PublicKeyPath, 0o600))
 	require.NoError(t, os.Symlink(p.PublicKeyPath, link))
-	_, err = readProtectionFile(ctx, link)
+	_, err = s3protect.ReadReceipt(ctx, link)
 	require.Error(t, err)
-	require.NoError(t, os.WriteFile(p.PublicKeyPath, make([]byte, maxEvidenceSize+1), 0o600))
-	_, err = readProtectionFile(ctx, p.PublicKeyPath)
+	require.NoError(t, os.WriteFile(p.PublicKeyPath, make([]byte, 4097), 0o600))
+	_, err = s3protect.ReadReceipt(ctx, p.PublicKeyPath)
 	require.Error(t, err)
 }

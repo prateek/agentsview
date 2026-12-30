@@ -41,10 +41,18 @@ func (index Snapshot) validate(id string) error {
 }
 
 func (index Snapshot) selectRevisions(catalog []Revision) ([]Revision, error) {
+	return index.selectByID(indexRevisions(catalog))
+}
+
+func indexRevisions(catalog []Revision) map[string]Revision {
 	byID := make(map[string]Revision, len(catalog))
 	for _, rev := range catalog {
 		byID[rev.ID] = rev
 	}
+	return byID
+}
+
+func (index Snapshot) selectByID(byID map[string]Revision) ([]Revision, error) {
 	seen := make(map[string]bool, len(index.Manifests))
 	selected := make([]Revision, 0, len(index.Manifests))
 	for _, id := range index.Manifests {

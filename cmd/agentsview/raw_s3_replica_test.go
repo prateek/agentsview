@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"testing"
 
+	"go.kenn.io/agentsview/internal/s3protect"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/agentsview/internal/raws3"
@@ -112,10 +114,10 @@ func TestNativeEndpointAliases(t *testing.T) {
 		{"https://bücher.example", "https://xn--bcher-kva.example"},
 		{"https://[2001:db8::1]", "https://[2001:0db8:0:0:0:0:0:1]:443"},
 	} {
-		want, err := nativeEndpoint(hosts[0])
+		want, err := s3protect.EndpointIdentity(hosts[0])
 		require.NoError(t, err)
 		for _, alias := range hosts[1:] {
-			got, err := nativeEndpoint(alias)
+			got, err := s3protect.EndpointIdentity(alias)
 			require.NoError(t, err)
 			assert.Equal(t, want, got)
 		}

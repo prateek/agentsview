@@ -1,5 +1,5 @@
 ---
-last_edited: 2026-12-29
+last_edited: 2026-12-30
 title: S3 Recovery Protection
 description: Verify independently retained S3 copies before removing local Claude or Codex transcripts.
 ---
@@ -34,10 +34,110 @@ command `s3-evict` has its own checks.
    receipt from that verifier after the replica completes verification.
    Preview removal before applying it.
 
-The verifier is an external service you operate. AgentsView does not run it,
-copy your archive, or infer retention from a successful upload. Without an
-independent verifier and receipt, keep your originals. Offline
-`s3-evict-native --recover` remains available after interruption.
+## Run the independent verifier
+
+Run `agentsview source raw s3-protect` separately on an independent host. The
+sender does not need the verifier to upload. Only the verifier can sign
+receipts. No command installs a daemon, changes bucket policy or deletes an
+object. Supervise one job per bucket with a local timer.
+
+### Enroll a bucket
+
+Choose a clean, versioned replica with a default COMPLIANCE lock. Use the same
+bucket name at the two endpoints. Keep administration off both the writer and
+the verifier. Set the default duration longer than the local minimum plus the
+time between renewals. For example, with a 30-day minimum and a 90-day lock,
+renew the oldest protected versions well before day 60. Renewing a receipt does
+not extend a lock. New uploads do not refresh old objects such as the root
+marker. Have a separate administrator extend protection on the **recorded
+versions** or migrate and verify a new replica. Never replace an existing key to
+renew it.
+
+```sh
+export AWS_S3_ENDPOINT=https://primary.example
+export AWS_REGION=auto
+export AGENTSVIEW_S3_REPLICA_ENDPOINT=https://backup.example
+export AGENTSVIEW_S3_REPLICA_REGION=us-east-1
+agentsview source raw s3-protect init --state-dir ./protection \
+  --s3-bucket example-history --minimum-remaining 720h
+```
+
+The directory must be new. Preserve `issuer.seed` only on the verifier or in an
+offline backup. Transfer `policy.json` separately to trusted storage and install
+it on the writer. Back up the verifier directory independently of the sender.
+Reserve it for this job, including its temporary `stage` directory.
+
+### Publish and check a receipt
+
+Supply each role's `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY` and optional
+`SESSION_TOKEN` with the prefix below. Use distinct key IDs. Give the verifier a
+separate reader key and a private, authenticated copy of the writer's signed
+checkpoint. Automate checkpoint delivery through a restricted file transfer that
+publishes complete files atomically. Never give the writer access to the
+verifier's state directory.
+
+| Environment prefix             | Access                                                         |
+| ------------------------------ | -------------------------------------------------------------- |
+| `AGENTSVIEW_S3_VERIFY_`        | List and read the primary                                      |
+| `AGENTSVIEW_S3_REPLICA_WRITE_` | Create replica objects                                         |
+| `AGENTSVIEW_S3_REPLICA_`       | List versions, read exact versions and inspect their retention |
+
+```sh
+export AGENTSVIEW_S3_KEY_FILE=./keys/reader.json
+export AGENTSVIEW_S3_CHECKPOINT=./inbox/checkpoint
+agentsview source raw s3-protect run --state-dir ./protection
+agentsview source raw s3-protect status --state-dir ./protection --warn-before 168h
+```
+
+A run verifies all encrypted history, restores the current heads and signed
+snapshots and copies missing referenced keys with conditional creates. It reads
+back the protected versions and checks recovery independently before signing. A
+changed source, unexpected version, delete marker, insufficient retention,
+missing previous dependency or failed restore blocks issuance. Interrupted
+uploads can be retried. Only one process can run per state directory.
+
+Reserve room for two encrypted copies plus temporary plaintext restores on a
+private disk. Each verification reads the full archive. The defaults allow 64
+GiB per encrypted copy (`--max-archive-bytes`), 500,000 keys per store and 30
+minutes per command (`--timeout`). Measure the verification time and request
+costs before scheduling. Schedule a run after the checkpoint arrives and before
+removal. The receipt is valid for ten minutes after verification. A continuously
+healthy outbox needs successful refreshes within that window.
+
+Both `run` and `status` emit JSON. Alert on a nonzero exit, absent heartbeat or
+`healthy: false`. The offline status check verifies the latest signed inventory
+and deadline. It checks checkpoint freshness when `AGENTSVIEW_S3_CHECKPOINT` is
+set. `--warn-before` adds a lead time to the minimum for this check only.
+Monitor the timer separately in case it stops. A failed refresh clears the local
+receipt after obtaining the lock. Already delivered receipts remain usable until
+their signed expiry.
+
+Preserve `records/<record>` under its original digest name away from the sender
+before returning `receipt` to the writer. Each immutable record holds the signed
+checkpoint, exact version inventory and its first signature. Keep the public
+policy separate. Protect the history and state against rollback. An operator who
+can replace the verifier's state or signing seed can undermine the guarantees.
+
+### Restore when the primary is gone
+
+Use a trusted policy, a previously saved record, the replica endpoint and
+region, read-only replica credentials and the offline recovery key. Recovery
+reads the version IDs named in the signed inventory, including when a newer
+version hides the protected bytes. It needs no issuer key or live primary.
+Receipt expiry stops local removal. It does not block restoration of surviving
+versions.
+
+```sh
+export AGENTSVIEW_S3_KEY_FILE=./offline/recovery.json
+agentsview source raw s3-protect recover ./recovered \
+  --record-dir "./records/$RECORD" --policy ./offline/policy.json
+```
+
+The destination must be new. Use `--manifest ID` or `--snapshot ID` to recover a
+historical selection. Recovery verifies the complete signed commit catalog and
+fetches only the selected payloads. Preserve the catalog, version IDs, keys and
+records together. Losing the offline key or a required object can make recovery
+impossible. Rehearse regularly with the primary unavailable.
 
 ## Choose a retention policy
 

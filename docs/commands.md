@@ -875,6 +875,14 @@ preserve edits separately. A local receipt stays behind for each revision.
 This operation leaves the S3 archive, native transcripts and searchable
 SQLite data intact.
 
+#### Protect and recover an independent S3 replica
+
+Run `agentsview source raw s3-protect` on a separate verifier host. Use
+`init` to enroll the bucket, `run` to copy and restore protected versions,
+`status` for offline health checks and `recover DEST` to restore a saved
+record without the primary. See [S3 recovery protection](/docs/s3-protection/)
+for credentials, retention, scheduling and recovery.
+
 #### Reclaim space from standalone originals on a Mac
 
 `s3-evict-native` can remove **original files** for inactive, standalone
