@@ -29,12 +29,12 @@ func TestCheckRemovalRequiresEncryptedReader(t *testing.T) {
 	plain.readOnly = true
 	reader.checkpoint = ""
 	for _, store := range []*Store{plain, writer, reader} {
-		assert.ErrorContains(t, store.CheckRemoval(ctx, rev), "encrypted read-only archive")
+		require.ErrorContains(t, store.CheckRemoval(ctx, rev), "encrypted read-only archive")
 	}
 
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	assert.ErrorIs(t, recovery.CheckRemoval(canceled, rev), context.Canceled)
+	require.ErrorIs(t, recovery.CheckRemoval(canceled, rev), context.Canceled)
 }
 
 func TestCheckRemovalRequiresExactSignedHead(t *testing.T) {
@@ -69,7 +69,7 @@ func TestCheckRemovalRequiresExactSignedHead(t *testing.T) {
 		{ID: rev.ID, Manifest: rev.Manifest, Generation: rev.Generation, Latest: false},
 		{ID: old.ID, Manifest: rev.Manifest, Generation: rev.Generation, Latest: true},
 	} {
-		assert.Error(t, reader.CheckRemoval(ctx, invalid))
+		require.Error(t, reader.CheckRemoval(ctx, invalid))
 	}
 
 	// The stale signature suffices for browsing. It cannot authorize the new
@@ -77,17 +77,17 @@ func TestCheckRemovalRequiresExactSignedHead(t *testing.T) {
 	require.NoError(t, os.WriteFile(writer.checkpoint, stale, 0o600))
 	_, err = reader.Catalog(ctx)
 	require.NoError(t, err)
-	assert.ErrorContains(t, reader.CheckRemoval(ctx, rev), "does not pin")
-	assert.ErrorContains(t, reader.CheckRemoval(ctx, old), "head changed")
+	require.ErrorContains(t, reader.CheckRemoval(ctx, rev), "does not pin")
+	require.ErrorContains(t, reader.CheckRemoval(ctx, old), "head changed")
 
 	wrongGeneration := rev
 	wrongGeneration.Generation--
 	require.NoError(t, writer.writeCheckpoint(ctx, []Revision{wrongGeneration}, false))
-	assert.ErrorContains(t, reader.CheckRemoval(ctx, rev), "does not pin")
+	require.ErrorContains(t, reader.CheckRemoval(ctx, rev), "does not pin")
 
 	current[0] ^= 1
 	require.NoError(t, os.WriteFile(writer.checkpoint, current, 0o600))
-	assert.ErrorContains(t, reader.CheckRemoval(ctx, rev), "cannot verify signed checkpoint")
+	require.ErrorContains(t, reader.CheckRemoval(ctx, rev), "cannot verify signed checkpoint")
 	require.NoError(t, os.Remove(writer.checkpoint))
 	err = reader.CheckRemoval(ctx, rev)
 	require.ErrorContains(t, err, "cannot verify signed checkpoint")
@@ -124,18 +124,18 @@ func TestCheckRemovalReadsLiveMarkerAndSelectedHead(t *testing.T) {
 
 	marker := filepath.Join(root, modeKey)
 	require.NoError(t, os.Remove(marker))
-	assert.ErrorContains(t, reader.CheckRemoval(ctx, rev), "archive mode marker")
+	require.ErrorContains(t, reader.CheckRemoval(ctx, rev), "archive mode marker")
 	assert.NoFileExists(t, marker)
 	wrong := writer.modeValue()
 	wrong[len(wrong)-1] ^= 1
 	require.NoError(t, os.WriteFile(marker, wrong, 0o600))
-	assert.ErrorContains(t, reader.CheckRemoval(ctx, rev), "archive mode marker")
+	require.ErrorContains(t, reader.CheckRemoval(ctx, rev), "archive mode marker")
 	require.NoError(t, os.WriteFile(marker, writer.modeValue(), 0o600))
 
 	firstSlot := filepath.Join(root, writer.commitKey(second, 1))
 	invalidSlot := filepath.Join(root, writer.commitKey(second, 0))
 	require.NoError(t, os.Rename(firstSlot, invalidSlot))
-	assert.ErrorContains(t, reader.CheckRemoval(ctx, rev), "source sequence changed")
+	require.ErrorContains(t, reader.CheckRemoval(ctx, rev), "source sequence changed")
 	require.NoError(t, os.Rename(invalidSlot, firstSlot))
 
 	head := filepath.Join(root, writer.commitKey(second, 2))
@@ -143,11 +143,11 @@ func TestCheckRemovalReadsLiveMarkerAndSelectedHead(t *testing.T) {
 	require.NoError(t, err)
 	wire[len(wire)-1] ^= 1
 	require.NoError(t, os.WriteFile(head, wire, 0o600))
-	assert.ErrorContains(t, reader.CheckRemoval(ctx, rev), "cannot verify current archive head")
+	require.ErrorContains(t, reader.CheckRemoval(ctx, rev), "cannot verify current archive head")
 	require.NoError(t, os.Remove(firstSlot))
-	assert.ErrorContains(t, reader.CheckRemoval(ctx, rev), "head changed")
+	require.ErrorContains(t, reader.CheckRemoval(ctx, rev), "head changed")
 	require.NoError(t, os.Remove(head))
-	assert.ErrorContains(t, reader.CheckRemoval(ctx, rev), "head changed")
+	require.ErrorContains(t, reader.CheckRemoval(ctx, rev), "head changed")
 }
 
 type checkpointChange struct {
@@ -172,5 +172,5 @@ func TestCheckRemovalRejectsCheckpointChangeDuringHeadRead(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, revs, 1)
 	reader.objects = checkpointChange{reader.objects, func() error { return writer.writeCheckpoint(ctx, nil, false) }}
-	assert.ErrorContains(t, reader.CheckRemoval(ctx, revs[0]), "does not pin")
+	require.ErrorContains(t, reader.CheckRemoval(ctx, revs[0]), "does not pin")
 }

@@ -164,7 +164,7 @@ func TestNativeRecoveryFailuresPreserveOriginal(t *testing.T) {
 				return nil
 			}
 			scan := func(context.Context, string) ([]Candidate, error) {
-				t.Fatal("unexpected scan after failed archive verification")
+				require.FailNow(t, "unexpected scan after failed archive verification")
 				return nil, nil
 			}
 			policy := raws3.Retention{Apply: true, OlderThan: time.Hour}
