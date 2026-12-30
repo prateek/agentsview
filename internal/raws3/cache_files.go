@@ -142,14 +142,7 @@ func (i copyInventory) remove(ctx context.Context, stage string) error {
 			return err
 		}
 	}
-	for _, name := range slices.Backward(i.dirs) {
-		if name != "." {
-			if err := root.Remove(name); err != nil {
-				return err
-			}
-		}
-	}
-	if err := os.Remove(stage); err != nil {
+	if err := removeCacheDirs(ctx, root, i.dirs); err != nil {
 		return err
 	}
 	return atomicfile.SyncDir(filepath.Dir(stage))

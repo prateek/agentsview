@@ -199,6 +199,37 @@ func TestCacheRejectsUnexpectedMembers(t *testing.T) {
 	}
 }
 
+func TestCacheRetirementPreservesReplacedDirectories(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"stage", "nested"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			stage := filepath.Join(t.TempDir(), "retiring")
+			target := stage
+			if name == "nested" {
+				target = filepath.Join(stage, "claude", "project")
+			}
+			require.NoError(t, os.MkdirAll(target, 0o700))
+			layout := cacheLayout{dirs: map[string]bool{".": true, "claude": true, "claude/project": true}}
+			inventory, err := layout.inspect(ctx, stage, false)
+			require.NoError(t, err)
+			root, err := openCopyRoot(ctx, stage)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = root.Close() })
+
+			// A previous apply already removed the files. Another process
+			// replaces an empty directory after the final inventory.
+			require.NoError(t, os.Rename(target, filepath.Join(filepath.Dir(stage), "moved")))
+			require.NoError(t, os.WriteFile(target, []byte("unrelated"), 0o600))
+			require.Error(t, removeCacheDirs(ctx, root, inventory.dirs))
+			body, err := os.ReadFile(target)
+			require.NoError(t, err)
+			assert.Equal(t, "unrelated", string(body))
+		})
+	}
+}
+
 func TestCacheRequiresExclusiveManagedDirectory(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()

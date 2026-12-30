@@ -71,6 +71,47 @@ func TestS3OutputCancellationAndExclusion(t *testing.T) {
 	require.NoDirExists(t, outputScratch(dest))
 }
 
+func TestS3RestoreSyncBeforePublication(t *testing.T) {
+	t.Parallel()
+	for _, fail := range []bool{false, true} {
+		name := "complete"
+		if fail {
+			name = "directory sync failed"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			dest := filepath.Join(t.TempDir(), "restored")
+			fault := errors.New("directory sync failed")
+			var order []string
+			err := publishDirectory(t.Context(), dest, func(tree string) error {
+				root := filepath.Join(tree, "claude", "projects")
+				require.NoError(t, os.MkdirAll(root, 0o700))
+				require.NoError(t, os.WriteFile(filepath.Join(root, "test.jsonl"), []byte("{}"), 0o400))
+				return syncRestoreDirs(t.Context(), tree, func(dir string) error {
+					require.NoDirExists(t, dest)
+					rel, err := filepath.Rel(tree, dir)
+					require.NoError(t, err)
+					order = append(order, filepath.ToSlash(rel))
+					if fail && rel == "claude" {
+						return fault
+					}
+					return nil
+				})
+			})
+			if fail {
+				require.ErrorIs(t, err, fault)
+				require.Equal(t, []string{"claude/projects", "claude"}, order)
+				require.NoDirExists(t, dest)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, []string{"claude/projects", "claude", "."}, order)
+				require.FileExists(t, filepath.Join(dest, "claude", "projects", "test.jsonl"))
+			}
+			require.NoDirExists(t, outputScratch(dest))
+		})
+	}
+}
+
 func TestS3RestoreReclaimsInterruptedOutput(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()

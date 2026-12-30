@@ -15,6 +15,7 @@ import (
 	"go.kenn.io/agentsview/internal/ctxio"
 	"go.kenn.io/agentsview/internal/rawderive"
 	"go.kenn.io/agentsview/internal/rawsync"
+	"go.kenn.io/kit/atomicfile"
 )
 
 var atom = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
@@ -64,7 +65,7 @@ func (s *Store) restoreRevisions(ctx context.Context, dest string, selected []Re
 
 func (s *Store) stageRevisions(ctx context.Context, stage string, selected []Revision) (Report, error) {
 	var report Report
-	materializer := rawderive.Materializer{Store: s, BaseDir: filepath.Dir(stage), MaxTotalBytes: MaxObjectBytes}
+	materializer := rawderive.Materializer{Store: s, BaseDir: filepath.Dir(stage), MaxTotalBytes: MaxObjectBytes, SyncFiles: true}
 	seen := make(map[string]rawsync.Entry)
 	for _, r := range selected {
 		if err := ctx.Err(); err != nil {
@@ -90,7 +91,34 @@ func (s *Store) stageRevisions(ctx context.Context, stage string, selected []Rev
 		}
 	}
 	report.Files = len(seen)
-	return report, nil
+	return report, syncRestoreDirs(ctx, stage, atomicfile.SyncDir)
+}
+
+func syncRestoreDirs(ctx context.Context, stage string, syncDir func(string) error) error {
+	// The files are already synced. Persist their hard links before the
+	// directory entries that make each subtree reachable.
+	var dirs []string
+	err := filepath.WalkDir(stage, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			dirs = append(dirs, path)
+		}
+		return ctx.Err()
+	})
+	if err != nil {
+		return err
+	}
+	for _, dir := range slices.Backward(dirs) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := syncDir(dir); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Link only declared files. The materializer may also create temporary SQLite
