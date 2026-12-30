@@ -53,6 +53,13 @@ marker. Have a separate administrator extend protection on the **recorded
 versions** or migrate and verify a new replica. Never replace an existing key to
 renew it.
 
+The verifier checks the first new version in each batch before uploading the
+rest. If an upload lacks the required lock, stop verification and have the
+storage administrator check the default policy and the affected version IDs.
+Fixing the default alone leaves existing versions unchanged. Protect those exact
+versions or migrate to a new replica, then verify again before removing any
+originals.
+
 ```sh
 export AWS_S3_ENDPOINT=https://primary.example
 export AWS_REGION=auto
@@ -109,8 +116,14 @@ Both `run` and `status` emit JSON. Alert on a nonzero exit, absent heartbeat or
 and deadline. It checks checkpoint freshness when `AGENTSVIEW_S3_CHECKPOINT` is
 set. `--warn-before` adds a lead time to the minimum for this check only.
 Monitor the timer separately in case it stops. A failed refresh clears the local
-receipt after obtaining the lock. Already delivered receipts remain usable until
-their signed expiry.
+receipt after obtaining the lock. If the local disk fails, an older receipt may
+still be readable. Export a receipt only after a successful run and status
+check. Already delivered receipts remain usable until their signed expiry.
+
+A new snapshot can leave the writer's checkpoint unchanged. Confirm the snapshot
+ID is present in the protected inventory and rehearse recovery before relying on
+it. The verifier cannot detect a snapshot that was lost before it first observed
+it.
 
 Preserve `records/<record>` under its original digest name away from the sender
 before returning `receipt` to the writer. Each immutable record holds the signed

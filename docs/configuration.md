@@ -2199,6 +2199,8 @@ Grant only list and read access, including access to the bucket mode marker.
 
 For [encrypted history](/docs/commands/#encrypt-a-new-s3-archive), use a
 reader key. A recovery key also works. AgentsView refuses a writer key.
+Use absolute paths or paths starting with `~/` for `key_file` and `checkpoint`
+so the daemon and CLI always read the same files.
 Use a regular file owned by the process user with mode `0600`. In a container,
 copy a projected secret to a private directory owned by the runtime user
 before starting AgentsView. A symlink or a `0400` file will fail the check.

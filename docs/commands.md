@@ -693,6 +693,13 @@ same verified destination, the watcher can queue files locally during
 an outage. It checks the destination again before publishing. Keep the
 data directory, queued files and originals until recovery succeeds.
 
+The writer records the first time it sees the local session archive. Keep
+the entire `raw-sync` directory, including `checkpoint.db.archive-required`.
+If a previously observed archive disappears, restore the matching
+`sessions.db` and its deletion policy before retrying. A writer that has
+never seen the archive cannot detect its earlier loss. Before the first
+upload or upgrade, check that you are using the intended profile.
+
 Check `agentsview source raw status` after a restart.
 Inspect `rejected_sources` and `rejections` even if the queue is empty.
 An oversized or excluded source may never enter the queue. Check
@@ -892,11 +899,12 @@ checkpoint, data directory and originals on the same local APFS volume.
 Other platforms can use the managed read-only cache above.
 
 **Before removing an original, retain a second copy outside the writer's
-control.** AgentsView checks both archives during removal. It does not
-create the replica, enforce remote retention or copy changes between stores.
+control.** `s3-evict-native` reads both archives during removal. Run
+`s3-protect` on a separate host or use a compatible backup system to copy
+changes and verify retention before requesting removal.
 
-1. Give a separate backup system read access to the primary archive. Have
-   it preserve the original bucket name, object keys and bytes at a second
+1. Give the backup system read access to the primary archive. Have it
+   preserve the original bucket name, object keys and bytes at a second
    S3 endpoint. Include the root mode marker, full commit history, data
    objects and snapshot inventories. Keep old objects when the primary
    loses a file. A recent revision can still depend on older bytes.
