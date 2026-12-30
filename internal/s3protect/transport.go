@@ -23,9 +23,10 @@ import (
 )
 
 const (
-	maxKeys      = 500_000
-	maxWireBytes = raws3.MaxWireBytes
-	pageSize     = 1_000
+	maxKeys        = 500_000
+	maxWireBytes   = raws3.MaxWireBytes
+	pageSize       = 1_000
+	maxCursorBytes = 8192
 )
 
 func validKey(key string) bool { return raws3.ValidProtectedKey(key) }
@@ -157,7 +158,7 @@ func (r *remote) listPrimary(ctx context.Context, add func(string, slot) error) 
 		if !*page.IsTruncated && next == "" {
 			return nil
 		}
-		if !*page.IsTruncated || n == 0 || len(next) > 8192 || next == "" || next == aws.ToString(in.ContinuationToken) {
+		if !*page.IsTruncated || n == 0 || len(next) > maxCursorBytes || next == "" || next == aws.ToString(in.ContinuationToken) {
 			return errors.New("invalid primary archive continuation")
 		}
 		in.ContinuationToken = page.NextContinuationToken
@@ -191,7 +192,10 @@ func (r *remote) listVersions(ctx context.Context, add func(string, slot) error)
 		if !*page.IsTruncated && key == "" && id == "" {
 			return nil
 		}
-		if !*page.IsTruncated || len(page.Versions) == 0 || !validKey(key) || len(id) > 1024 || key == aws.ToString(in.KeyMarker) {
+		// MinIO can append cache metadata to NextKeyMarker. Pass the bounded
+		// cursor back verbatim. Only the rows delivered to add are object keys.
+		if !*page.IsTruncated || len(page.Versions) == 0 || key == "" || len(key) > maxCursorBytes ||
+			len(id) > 1024 || key == aws.ToString(in.KeyMarker) {
 			return errors.New("invalid replica version continuation")
 		}
 		in.KeyMarker, in.VersionIdMarker = page.NextKeyMarker, page.NextVersionIdMarker

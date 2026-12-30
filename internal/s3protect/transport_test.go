@@ -62,9 +62,10 @@ func TestProtectionPaginatedListings(t *testing.T) {
 		assert.Equal(t, "session", r.Header.Get("X-Amz-Security-Token"))
 		if q.Has("versions") {
 			isFirst := !q.Has("key-marker")
-			row, next := versionRow, "<NextKeyMarker>"+s3layout.ModeKey+"</NextKeyMarker><NextVersionIdMarker>v+1</NextVersionIdMarker>"
+			const marker = s3layout.ModeKey + "[minio_cache:v2,return:]"
+			row, next := versionRow, "<NextKeyMarker>"+marker+"</NextKeyMarker><NextVersionIdMarker>v+1</NextVersionIdMarker>"
 			if !isFirst {
-				assert.Equal(t, s3layout.ModeKey, q.Get("key-marker"))
+				assert.Equal(t, marker, q.Get("key-marker"))
 				assert.Equal(t, "v+1", q.Get("version-id-marker"))
 				row, next = strings.Replace(strings.Replace(versionRow, objectRow, second, 1), "v+1", "v2", 1), ""
 			}
@@ -107,6 +108,8 @@ func TestProtectionListingRefusesPartialAndShadowedArchives(t *testing.T) {
 		{"repeats first page", false, true, "<KeyCount>1</KeyCount>" + contents + "<NextContinuationToken>first</NextContinuationToken>"},
 		{"unexpected prefix", false, false, "<KeyCount>1</KeyCount>" + strings.Replace(contents, s3layout.ModeKey, "other", 1)},
 		{"missing marker", true, true, versionRow},
+		{"oversized marker", true, true, versionRow + "<NextKeyMarker>" + strings.Repeat("x", 8193) + "</NextKeyMarker>"},
+		{"unexpected version key", true, false, strings.Replace(versionRow, s3layout.ModeKey, s3layout.ModeKey+"[minio_cache:v2,return:]", 1)},
 		{"hidden delete", true, false, versionRow + "<DeleteMarker><Key>deleted</Key></DeleteMarker>"},
 		{"hidden version", true, false, strings.Replace(versionRow, "true", "false", 1)},
 		{"unversioned", true, false, strings.Replace(versionRow, "v+1", "null", 1)},
