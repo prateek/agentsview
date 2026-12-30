@@ -174,7 +174,7 @@ func (j job) prepareStage(ctx context.Context) error {
 			return err
 		}
 	}
-	return publish(ctx, j.stage, map[string][]byte{".owner": marker})
+	return publish(ctx, j.stage, map[string][]byte{".owner": marker}, "source", "replica")
 }
 
 func (j job) check(ctx context.Context, cp []byte, prior map[string]pin, res *Result) (rec record, err error) {

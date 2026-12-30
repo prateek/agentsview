@@ -49,6 +49,15 @@ func readPrivate(ctx context.Context, path string, limit int64) ([]byte, error) 
 	if err := safefileio.ValidatePrivateCurrentUserFile(file); err != nil {
 		return nil, errors.Join(err, file.Close())
 	}
+	// Windows can deny even a one-byte read while another process holds
+	// the lock. Its empty file needs only a metadata check before TryLock.
+	if limit == 0 {
+		info, err := file.Stat()
+		if err == nil && info.Size() != 0 {
+			err = errors.New("expected an empty protection lock")
+		}
+		return nil, errors.Join(err, file.Close(), ctx.Err())
+	}
 	data, err := io.ReadAll(io.LimitReader(file, limit+1))
 	if err = errors.Join(err, file.Close(), ctx.Err()); err != nil {
 		return nil, err

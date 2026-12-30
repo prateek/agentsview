@@ -8,10 +8,10 @@ import (
 	"path/filepath"
 	"strings"
 
-	"go.kenn.io/agentsview/internal/s3layout"
-
 	"go.kenn.io/agentsview/internal/raws3"
+	"go.kenn.io/agentsview/internal/s3layout"
 	"go.kenn.io/kit/atomicfile"
+	"go.kenn.io/kit/safefileio"
 )
 
 type Recovery struct {
@@ -49,7 +49,13 @@ func Recover(ctx context.Context, o Recovery) (report raws3.Report, err error) {
 		return report, err
 	}
 	defer func() { err = errors.Join(err, os.RemoveAll(work)) }()
+	if err := safefileio.EnsurePrivateDirShallow(work); err != nil {
+		return report, err
+	}
 	dir := filepath.Join(work, "archive")
+	if err := safefileio.EnsurePrivateDirShallow(dir); err != nil {
+		return report, err
+	}
 	sizes := make(map[string]int64, len(rec.Objects))
 	var metadata []string
 	for name, obj := range rec.Objects {

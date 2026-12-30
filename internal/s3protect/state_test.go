@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/agentsview/internal/raws3"
 	"go.kenn.io/agentsview/internal/s3layout"
+	"go.kenn.io/kit/safefileio"
 )
 
 func initVerifier(t *testing.T) (string, archive, Policy, ed25519.PrivateKey) {
@@ -22,6 +23,8 @@ func initVerifier(t *testing.T) (string, archive, Policy, ed25519.PrivateKey) {
 	dir := filepath.Join(t.TempDir(), "verifier")
 	ctx := t.Context()
 	require.NoError(t, Init(ctx, dir, "test-bucket", "https://primary.example", "https://replica.example", time.Hour, false))
+	require.NoError(t, safefileio.ValidatePrivateDir(dir))
+	require.NoError(t, safefileio.ValidatePrivateDir(filepath.Join(dir, "records")))
 	a, err := settings(ctx, dir)
 	require.NoError(t, err)
 	policy, _, err := LoadPolicy(ctx, filepath.Join(dir, policyName))
@@ -106,6 +109,10 @@ func TestProtectionLockAndOutbox(t *testing.T) {
 	ctx := t.Context()
 	data := []byte("outbox")
 	require.NoError(t, replace(ctx, dir, receiptName, data))
+	require.NoError(t, replace(ctx, dir, ".lock", []byte("unexpected")))
+	_, err := Run(ctx, Options{Dir: dir})
+	require.ErrorContains(t, err, "invalid protection lock")
+	require.NoError(t, replace(ctx, dir, ".lock", nil))
 	lock := flock.New(filepath.Join(dir, ".lock"), flock.SetFlag(os.O_RDWR))
 	held, err := lock.TryLock()
 	require.NoError(t, err)
@@ -132,6 +139,9 @@ func TestStagingCleanupOnlyReclaimsOwnedWork(t *testing.T) {
 	j := job{stage: filepath.Join(dir, "stage"), policy: policy}
 	ctx := t.Context()
 	require.NoError(t, j.prepareStage(ctx))
+	for _, name := range []string{".", "source", "replica"} {
+		require.NoError(t, safefileio.ValidatePrivateDir(filepath.Join(j.stage, name)))
+	}
 	marker := filepath.Join(j.stage, ".owner")
 	stale := filepath.Join(j.stage, "partial")
 	require.NoError(t, os.WriteFile(stale, nil, 0o600))

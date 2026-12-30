@@ -84,8 +84,13 @@ func publish(ctx context.Context, dest string, files map[string][]byte, dirs ...
 			err = errors.Join(err, os.RemoveAll(stage))
 		}
 	}()
+	// MkdirTemp alone leaves an inherited ACL on Windows. Protect the
+	// empty staging directory before creating any confidential files.
+	if err := safefileio.EnsurePrivateDirShallow(stage); err != nil {
+		return err
+	}
 	for _, dir := range dirs {
-		if err := os.Mkdir(filepath.Join(stage, dir), 0o700); err != nil {
+		if err := safefileio.EnsurePrivateDirShallow(filepath.Join(stage, dir)); err != nil {
 			return err
 		}
 	}
