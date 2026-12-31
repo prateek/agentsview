@@ -186,3 +186,15 @@ func TestNativeRecoveryFailuresPreserveOriginal(t *testing.T) {
 		})
 	}
 }
+
+func TestMissingNativeFileSkipsRecovery(t *testing.T) {
+	t.Parallel()
+	c := removalCandidate(filepath.Join(t.TempDir(), "missing.jsonl"), 3)
+	reader := &countingReader{}
+	policy := raws3.Retention{OlderThan: time.Hour}
+	rows, err := run(t.Context(), reader, "", policy, "", []Candidate{c}, nil)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, "deferred", rows[0].Action)
+	require.Zero(t, reader.calls)
+}
