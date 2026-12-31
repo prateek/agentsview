@@ -77,8 +77,19 @@ func TestCheckRemovalRequiresExactSignedHead(t *testing.T) {
 	require.NoError(t, os.WriteFile(writer.checkpoint, stale, 0o600))
 	_, err = reader.Catalog(ctx)
 	require.NoError(t, err)
+	listings := &countListings{objectBackend: reader.objects}
+	reader.objects = listings
+	modeReads := 0
+	reader.mode = checkpointChange{reader.mode, func() error {
+		modeReads++
+		return nil
+	}}
 	require.ErrorContains(t, reader.CheckRemoval(ctx, rev), "does not pin")
+	require.Zero(t, modeReads)
+	require.Zero(t, listings.rows)
 	require.ErrorContains(t, reader.CheckRemoval(ctx, old), "head changed")
+	require.Positive(t, modeReads)
+	require.Positive(t, listings.rows)
 
 	wrongGeneration := rev
 	wrongGeneration.Generation--

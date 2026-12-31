@@ -78,8 +78,7 @@ func run(ctx context.Context, store currentReader, journal Journal,
 		row.Bytes = c.Revision.Manifest.Entries[0].Length
 		// Avoid recovering recent or obviously changed sources. The detached
 		// descriptor is checked independently before any removal.
-		info, err := os.Lstat(c.Path)
-		if err != nil || !info.Mode().IsRegular() || info.Size() != row.Bytes || !info.ModTime().Before(before) {
+		if !nativeCandidateReady(c.Path, row.Bytes, before) {
 			row.Reason = "recent or changed source"
 			results = append(results, row)
 			continue
@@ -96,6 +95,10 @@ func run(ctx context.Context, store currentReader, journal Journal,
 			attempts++
 		}
 		digest, err := verifyRecovery(ctx, store, c.Revision)
+		if err == nil && !policy.Apply {
+			// Apply does this after the dependency scan, just before staging.
+			err = store.CheckRemoval(ctx, c.Revision)
+		}
 		if err != nil {
 			row.Reason = err.Error()
 			incomplete = errors.New("one or more native sources failed recovery")
@@ -126,6 +129,11 @@ func run(ctx context.Context, store currentReader, journal Journal,
 			return now.Reason == "" && now.Path == c.Path && now.Revision.ID == c.Revision.ID
 		}) {
 			row.Reason = "source or dependency changed during verification"
+		} else if err := recheck(ctx); err != nil {
+			// Check again after discovery. Even a rolled-back move resets
+			// the file's age if storage became unavailable during the scan.
+			row.Reason = err.Error()
+			return append(results, row), err
 		} else if err := journal.apply(ctx, c, digest, before, &row, recheck); err != nil {
 			return append(results, row), err
 		}
@@ -143,9 +151,7 @@ func verifyRecovery(ctx context.Context, store currentReader, rev raws3.Revision
 		// Restore errors may contain local paths or storage details.
 		return [sha256.Size]byte{}, errors.Join(ctx.Err(), errors.New("archive recovery failed"))
 	}
-	// A restore can take minutes. Recheck the head before reporting
-	// eligibility or starting the final local dependency scan.
-	return digest, store.CheckRemoval(ctx, rev)
+	return digest, nil
 }
 
 // Recover from the reader's catalog into fresh private storage. The digest

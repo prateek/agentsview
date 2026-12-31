@@ -919,8 +919,10 @@ A compressed sibling can still pin the parent of a session.
 An incomplete discovery stops the operation.
 
 Start with a preview. Protect specific current revisions with repeated
-`--keep` flags. The default minimum age is 720 hours. A restored file
-starts a new retention period, even if its modification time is old.
+`--keep` flags. The default minimum age is 720 hours. AgentsView checks
+when each file was created, modified or last changed before downloading
+it. Restoring a file or rolling back a staged move restarts the waiting
+period, even if the modification time is old.
 
 ```bash
 agentsview source raw s3-evict-native --s3-bucket example-encrypted \
@@ -943,11 +945,12 @@ Without `--manifest`, each apply attempts up to 32 eligible originals.
 A busy file or a failed verification also uses a slot. Repeat the command
 for deferred files or use `--manifest` to select one directly.
 
-Apply repeats verification and scans for new dependencies before moving
-each file. It records a local intent, moves the file to private staging,
-checks whether macOS reports it as busy and verifies its identity and
-bytes again. Just before removal, it rechecks the bucket's mode marker,
-the source's latest signed revision and the signed checkpoint. If a check
+After restoring the archived bytes, apply scans for new dependencies and
+rechecks the bucket's mode marker, the latest signed revision and the
+signed checkpoint. If storage is unavailable at this point, the file stays
+in place. AgentsView then records a local intent, moves the file to private
+staging, checks whether macOS reports it as busy and verifies its identity
+and bytes again. It repeats the archive check just before removal. If a check
 fails in staging, AgentsView tries to put the original back without
 overwriting a new file at the old name.
 
@@ -969,8 +972,9 @@ If removal already completed, use the recorded manifest ID with
 If you previously used `s3-protect`, keep your original binary, signed
 inventory, policy, recovery key and access to the replica versions.
 Use `s3-protect recover` from that build (for example, `615633b2b`) with
-its recovery guide. The current `s3-restore` command reads the archive
-directly and cannot select object versions from those records.
+`docs/s3-protection.md` from the same commit. The current `s3-restore`
+command reads the archive directly and cannot select object versions
+from those records.
 
 ______________________________________________________________________
 

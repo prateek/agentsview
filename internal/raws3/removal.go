@@ -23,6 +23,11 @@ func (s *Store) CheckRemoval(ctx context.Context, rev Revision) error {
 		return errors.New("expected a current archive revision")
 	}
 
+	// Reject a stale local pin before doing any per-source remote work.
+	if err := s.checkRemovalPin(ctx, rev); err != nil {
+		return err
+	}
+
 	// CheckMode allows empty buckets. A missing marker can never authorize removal.
 	meta, err := s.mode.Inspect(ctx, modeKey)
 	if err != nil || s.matchMode(ctx, meta, s.modeValue()) != nil {
@@ -50,8 +55,12 @@ func (s *Store) CheckRemoval(ctx context.Context, rev Revision) error {
 		return errors.Join(ctx.Err(), errors.New("cannot verify current archive head"))
 	}
 
-	// Read the checkpoint last to catch writer progress during the remote
-	// reads. An ancestor pin is sufficient for browsing but never for removal.
+	// Catch writer progress during the remote reads.
+	return s.checkRemovalPin(ctx, rev)
+}
+
+// An ancestor pin is sufficient for browsing but never for removal.
+func (s *Store) checkRemovalPin(ctx context.Context, rev Revision) error {
 	heads, err := s.readCheckpoint(ctx)
 	if err != nil {
 		return errors.Join(ctx.Err(), errors.New("cannot verify signed checkpoint"))

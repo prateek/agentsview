@@ -70,7 +70,7 @@ func TestNativeApplyLimitsRecoveriesAndRechecks(t *testing.T) {
 		}}}
 	}
 	sources[0].Reason = "shared dependency"
-	policy := raws3.Retention{Apply: true, OlderThan: time.Hour, Keep: []string{sources[1].Revision.ID}}
+	policy := raws3.Retention{Apply: true, OlderThan: time.Nanosecond, Keep: []string{sources[1].Revision.ID}}
 	reader := &countingReader{}
 	journal := Journal(filepath.Join(root, "journal"))
 	scans := 0
@@ -137,13 +137,14 @@ func TestNativeRecoveryFailuresPreserveOriginal(t *testing.T) {
 		name      string
 		reader    countingReader
 		failCheck int
+		preview   bool
 		reason    string
 	}{
 		{name: "before restore", failCheck: 1, reason: "checkpoint changed"},
 		{name: "offline", reader: countingReader{offline: true}, reason: "archive recovery failed"},
 		{name: "wrong length", reader: countingReader{content: "abcd"}, reason: "archive recovery failed"},
 		{name: "wrong selection", reader: countingReader{badSelection: true}, reason: "archive recovery failed"},
-		{name: "during restore", failCheck: 2, reason: "checkpoint changed"},
+		{name: "during preview restore", preview: true, failCheck: 2, reason: "checkpoint changed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -167,7 +168,7 @@ func TestNativeRecoveryFailuresPreserveOriginal(t *testing.T) {
 				require.FailNow(t, "unexpected scan after failed archive verification")
 				return nil, nil
 			}
-			policy := raws3.Retention{Apply: true, OlderThan: time.Hour}
+			policy := raws3.Retention{Apply: !tc.preview, OlderThan: time.Nanosecond}
 			rows, err := run(t.Context(), &tc.reader, journal, policy, "", []Candidate{c}, scan)
 			require.Error(t, err)
 			require.Len(t, rows, 1)
