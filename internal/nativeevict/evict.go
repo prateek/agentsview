@@ -22,39 +22,27 @@ import (
 const maxApplyAttempts = 32
 
 type currentReader interface {
-	CheckRemovalMode(context.Context) error
+	CheckRemoval(context.Context, raws3.Revision) error
 	RestoreCurrent(context.Context, string, raws3.Revision) (raws3.Report, error)
 }
 
-type verification struct {
-	primary, replica currentReader
-	protect          func(context.Context, raws3.Revision) error
-	unavailable      string
-}
-
-// Run verifies recovery from the primary archive and a separate replica.
-// Apply requires exclusive access to the writer checkpoint and an initialized journal.
-func Run(ctx context.Context, store, replica *raws3.Store, protection Protection, journal Journal,
+// Run verifies recovery from the encrypted archive. Apply requires exclusive
+// access to the writer checkpoint and an initialized journal.
+func Run(ctx context.Context, store *raws3.Store, journal Journal,
 	policy raws3.Retention, manifest string, candidates []Candidate, scan func(context.Context, string) ([]Candidate, error),
 ) ([]raws3.CacheResult, error) {
 	if store == nil {
-		return nil, errors.New("primary verification required for native removal")
+		return nil, errors.New("an archive reader is required for native removal")
 	}
-	v := verification{primary: store, replica: replica, protect: func(ctx context.Context, rev raws3.Revision) error {
-		return protection.Check(ctx, replica, rev)
-	}}
-	if err := store.CheckReplica(ctx, replica); err != nil {
-		if policy.Apply || ctx.Err() != nil {
-			return nil, err
-		}
-		v.unavailable = err.Error()
-	}
-	return v.run(ctx, journal, policy, manifest, candidates, scan)
+	return run(ctx, store, journal, policy, manifest, candidates, scan)
 }
 
-func (v verification) run(ctx context.Context, journal Journal,
+func run(ctx context.Context, store currentReader, journal Journal,
 	policy raws3.Retention, manifest string, candidates []Candidate, scan func(context.Context, string) ([]Candidate, error),
 ) ([]raws3.CacheResult, error) {
+	if policy.OlderThan <= 0 || policy.Apply && (journal == "" || scan == nil) {
+		return nil, errors.New("native removal requires a positive age and apply requires a journal and source scan")
+	}
 	requested := slices.Clone(policy.Keep)
 	if manifest != "" {
 		requested = append(requested, manifest)
@@ -84,17 +72,14 @@ func (v verification) run(ctx context.Context, journal Journal,
 			results = append(results, row)
 			continue
 		}
+		if len(c.Revision.Manifest.Entries) != 1 {
+			return results, errors.New("expected a single native transcript")
+		}
 		row.Bytes = c.Revision.Manifest.Entries[0].Length
 		// Avoid recovering recent or obviously changed sources. The detached
 		// descriptor is checked independently before any removal.
-		info, err := os.Lstat(c.Path)
-		if err != nil || !info.Mode().IsRegular() || info.Size() != row.Bytes || !info.ModTime().Before(before) {
+		if !nativeCandidateReady(c.Path, row.Bytes, before) {
 			row.Reason = "recent or changed source"
-			results = append(results, row)
-			continue
-		}
-		if v.unavailable != "" {
-			row.Reason = v.unavailable
 			results = append(results, row)
 			continue
 		}
@@ -109,7 +94,11 @@ func (v verification) run(ctx context.Context, journal Journal,
 			}
 			attempts++
 		}
-		digest, err := v.recoverBoth(ctx, c.Revision)
+		digest, err := verifyRecovery(ctx, store, c.Revision)
+		if err == nil && !policy.Apply {
+			// Apply does this after the dependency scan, just before staging.
+			err = store.CheckRemoval(ctx, c.Revision)
+		}
 		if err != nil {
 			row.Reason = err.Error()
 			incomplete = errors.New("one or more native sources failed recovery")
@@ -131,13 +120,18 @@ func (v verification) run(ctx context.Context, journal Journal,
 			return results, err
 		}
 		recheck := func(ctx context.Context) error {
-			return v.protect(ctx, c.Revision)
+			// Bound the wait for storage while the transcript is staged.
+			checkCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
+			return store.CheckRemoval(checkCtx, c.Revision)
 		}
 		if !slices.ContainsFunc(current, func(now Candidate) bool {
 			return now.Reason == "" && now.Path == c.Path && now.Revision.ID == c.Revision.ID
 		}) {
 			row.Reason = "source or dependency changed during verification"
 		} else if err := recheck(ctx); err != nil {
+			// Check again after discovery. Even a rolled-back move resets
+			// the file's age if storage became unavailable during the scan.
 			row.Reason = err.Error()
 			return append(results, row), err
 		} else if err := journal.apply(ctx, c, digest, before, &row, recheck); err != nil {
@@ -148,27 +142,14 @@ func (v verification) run(ctx context.Context, journal Journal,
 	return results, errors.Join(ctx.Err(), incomplete, limited)
 }
 
-func (v verification) recoverBoth(ctx context.Context, rev raws3.Revision) ([sha256.Size]byte, error) {
-	var zero [sha256.Size]byte
-	if err := v.protect(ctx, rev); err != nil {
-		return zero, err
+func verifyRecovery(ctx context.Context, store currentReader, rev raws3.Revision) ([sha256.Size]byte, error) {
+	if err := store.CheckRemoval(ctx, rev); err != nil {
+		return [sha256.Size]byte{}, err
 	}
-	digest, err := nativeRecoveryDigest(ctx, v.primary, rev)
+	digest, err := nativeRecoveryDigest(ctx, store, rev)
 	if err != nil {
-		return zero, errors.New("independent recovery failed")
-	}
-	second, err := nativeRecoveryDigest(ctx, v.replica, rev)
-	if err != nil {
-		return zero, errors.New("replica recovery failed")
-	}
-	if second != digest {
-		return zero, errors.New("replica recovery bytes differ")
-	}
-	if err := v.primary.CheckRemovalMode(ctx); err != nil {
-		return zero, errors.New("cannot verify primary archive marker")
-	}
-	if err := v.replica.CheckRemovalMode(ctx); err != nil {
-		return zero, errors.New("cannot verify replica archive marker")
+		// Restore errors may contain local paths or storage details.
+		return [sha256.Size]byte{}, errors.Join(ctx.Err(), errors.New("archive recovery failed"))
 	}
 	return digest, nil
 }

@@ -38,7 +38,7 @@ func (s *Store) checkCheckpoint(ctx context.Context, history []Revision) error {
 	if s.checkpoint == "" {
 		return nil
 	}
-	heads, _, err := s.readCheckpoint(ctx)
+	heads, err := s.readCheckpoint(ctx)
 	if errors.Is(err, os.ErrNotExist) && s.keys != nil && len(s.keys.signer) != 0 && len(history) == 0 {
 		// Bootstrap before the first remote commit so a lost response can
 		// safely retry. Never learn an existing bucket's heads by default.
@@ -59,33 +59,33 @@ func (s *Store) checkCheckpoint(ctx context.Context, history []Revision) error {
 	return nil
 }
 
-func (s *Store) readCheckpoint(ctx context.Context) ([]checkpointHead, []byte, error) {
+func (s *Store) readCheckpoint(ctx context.Context) ([]checkpointHead, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if s.keys == nil || len(s.keys.public) != ed25519.PublicKeySize {
-		return nil, nil, errors.New("S3 checkpoints require archive keys")
+		return nil, errors.New("S3 checkpoints require archive keys")
 	}
 	f, err := safefileio.OpenCurrentUserFile(s.checkpoint)
 	if err != nil {
-		return nil, nil, fmt.Errorf("open S3 checkpoint: %w", err)
+		return nil, fmt.Errorf("open S3 checkpoint: %w", err)
 	}
 	b, err := io.ReadAll(io.LimitReader(f, maxCheckpointBytes+1))
 	if err = errors.Join(err, f.Close()); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if len(b) <= ed25519.SignatureSize || len(b) > maxCheckpointBytes {
-		return nil, nil, errors.New("invalid S3 checkpoint size")
+		return nil, errors.New("invalid S3 checkpoint size")
 	}
 	payload := b[ed25519.SignatureSize:]
 	if !ed25519.Verify(s.keys.public, append([]byte(checkpointDomain), payload...), b[:ed25519.SignatureSize]) {
-		return nil, nil, errors.New("invalid S3 checkpoint signature")
+		return nil, errors.New("invalid S3 checkpoint signature")
 	}
 	var cp archiveCheckpoint
 	if json.Unmarshal(payload, &cp) != nil || cp.Identity != s.id {
-		return nil, nil, errors.New("invalid S3 checkpoint or wrong archive")
+		return nil, errors.New("invalid S3 checkpoint or wrong archive")
 	}
-	return cp.Heads, b, nil
+	return cp.Heads, nil
 }
 
 // The single writer holds its commit lock through the check and replacement.

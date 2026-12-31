@@ -48,6 +48,19 @@ func openNativeEntry(ctx context.Context, path string) (nativeEntry, error) {
 	return nativeEntry{dir, filepath.Base(path)}, nil
 }
 
+func nativeOldEnough(st *unix.Stat_t, before time.Time) bool {
+	cutoff := before.UnixNano()
+	return st.Mtim.Nano() < cutoff && st.Ctim.Nano() < cutoff && st.Btim.Nano() < cutoff
+}
+
+// A rolled-back rename updates ctime. Skip the download and preserve the
+// attempt budget until the file passes the same age test as the open inode.
+func nativeCandidateReady(path string, size int64, before time.Time) bool {
+	var st unix.Stat_t
+	return unix.Lstat(path, &st) == nil && st.Mode&unix.S_IFMT == unix.S_IFREG &&
+		st.Size == size && nativeOldEnough(&st, before)
+}
+
 func sameNative(a, b unix.Stat_t) bool {
 	return a.Dev == b.Dev && a.Ino == b.Ino && a.Btim == b.Btim && a.Uid == b.Uid &&
 		a.Mode == b.Mode && a.Size == b.Size && a.Mtim == b.Mtim
@@ -96,8 +109,7 @@ func detachNative(ctx context.Context, path, staged string, digest [32]byte, bef
 	if err != nil {
 		return "deferred", err
 	}
-	if original.Mtim.Nano() >= before.UnixNano() || original.Ctim.Nano() >= before.UnixNano() ||
-		original.Btim.Nano() >= before.UnixNano() {
+	if !nativeOldEnough(&original, before) {
 		return "deferred", errors.New("native transcript is too recent")
 	}
 	if recheck == nil {
@@ -165,10 +177,10 @@ func (dst nativeEntry) discard(ctx context.Context, sourceDir int, original unix
 	if err != nil || !sameNative(now, original) {
 		return errNativeChanged
 	}
-	// The receipt can expire while the transcript is being hashed or synced.
-	// Check local proof again, then confirm that the staged inode stayed put.
+	// The archive may have advanced while the transcript was being hashed.
+	// Recheck the signed head, then confirm that the staged inode stayed put.
 	if err := recheck(ctx); err != nil {
-		return fmt.Errorf("%w: %w", errProtectionChanged, err)
+		return fmt.Errorf("%w: %w", errArchiveChanged, err)
 	}
 	var final unix.Stat_t
 	if unix.Fstatat(dst.dir, dst.name, &final, unix.AT_SYMLINK_NOFOLLOW) != nil ||

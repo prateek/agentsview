@@ -15,15 +15,16 @@ import (
 )
 
 type countingReader struct {
-	calls    int
-	offline  bool
-	noMarker bool
-	content  string
+	calls        int
+	offline      bool
+	check        func(context.Context, raws3.Revision) error
+	badSelection bool
+	content      string
 }
 
-func (r *countingReader) CheckRemovalMode(ctx context.Context) error {
-	if r.noMarker {
-		return errors.New("marker changed")
+func (r *countingReader) CheckRemoval(ctx context.Context, rev raws3.Revision) error {
+	if r.check != nil {
+		return r.check(ctx, rev)
 	}
 	return ctx.Err()
 }
@@ -47,10 +48,11 @@ func (r *countingReader) RestoreCurrent(ctx context.Context, dest string, rev ra
 	if err := os.WriteFile(filepath.Join(dir, "session.jsonl"), []byte(content), 0o600); err != nil {
 		return raws3.Report{}, err
 	}
+	if r.badSelection {
+		rev.ID = "unrelated"
+	}
 	return raws3.Report{Verified: true, Files: 1, Selections: []string{rev.ID}}, nil
 }
-
-func testProtection(ctx context.Context, _ raws3.Revision) error { return ctx.Err() }
 
 func TestNativeApplyLimitsRecoveriesAndRechecks(t *testing.T) {
 	t.Parallel()
@@ -68,9 +70,9 @@ func TestNativeApplyLimitsRecoveriesAndRechecks(t *testing.T) {
 		}}}
 	}
 	sources[0].Reason = "shared dependency"
-	policy := raws3.Retention{Apply: true, OlderThan: time.Hour, Keep: []string{sources[1].Revision.ID}}
-	reader, replica := &countingReader{}, &countingReader{}
-	v := verification{primary: reader, replica: replica, protect: testProtection}
+	policy := raws3.Retention{Apply: true, OlderThan: time.Nanosecond, Keep: []string{sources[1].Revision.ID}}
+	reader := &countingReader{}
+	journal := Journal(filepath.Join(root, "journal"))
 	scans := 0
 	scan := func(_ context.Context, path string) ([]Candidate, error) {
 		scans++
@@ -79,11 +81,10 @@ func TestNativeApplyLimitsRecoveriesAndRechecks(t *testing.T) {
 		return nil, nil
 	}
 	last := len(sources) - 1
-	rows, err := v.run(ctx, "", policy, "", sources, scan)
+	rows, err := run(ctx, reader, journal, policy, "", sources, scan)
 	require.ErrorContains(t, err, "recovery attempts")
 	require.Len(t, rows, len(sources))
 	require.Equal(t, maxApplyAttempts, reader.calls)
-	require.Equal(t, maxApplyAttempts, replica.calls)
 	require.Equal(t, maxApplyAttempts, scans)
 	require.Equal(t, "kept", rows[1].Action)
 	require.Equal(t, "source or dependency changed during verification", rows[last-1].Reason)
@@ -95,26 +96,26 @@ func TestNativeApplyLimitsRecoveriesAndRechecks(t *testing.T) {
 	// even when all the earlier sources are blocked.
 	reader.offline = true
 	reader.calls = 0
-	rows, err = v.run(ctx, "", policy, "", sources, scan)
+	rows, err = run(ctx, reader, journal, policy, "", sources, scan)
 	require.ErrorContains(t, err, "failed recovery")
 	require.Equal(t, maxApplyAttempts, reader.calls)
 	require.Len(t, rows, len(sources))
 	require.Equal(t, "batch limit reached", rows[last].Reason)
-	rows, err = v.run(ctx, "", policy, sources[last].Revision.ID, sources, scan)
+	rows, err = run(ctx, reader, journal, policy, sources[last].Revision.ID, sources, scan)
 	require.ErrorContains(t, err, "failed recovery")
 	require.Len(t, rows, 1)
-	require.Equal(t, "independent recovery failed", rows[0].Reason)
+	require.Equal(t, "archive recovery failed", rows[0].Reason)
 
 	policy.Apply = false
 	reader.calls = 0
-	rows, err = v.run(ctx, "", policy, "", sources, scan)
+	rows, err = run(ctx, reader, journal, policy, "", sources, scan)
 	require.ErrorContains(t, err, "failed recovery")
 	require.Len(t, rows, len(sources))
 	require.Equal(t, maxApplyAttempts+1, reader.calls)
-	require.Equal(t, "independent recovery failed", rows[last].Reason)
+	require.Equal(t, "archive recovery failed", rows[last].Reason)
 }
 
-func replicaCandidate(path string, size int64) Candidate {
+func removalCandidate(path string, size int64) Candidate {
 	return Candidate{Path: path, Revision: raws3.Revision{
 		ID: fmt.Sprintf("%064x", 1), Latest: true, Generation: 1,
 		Manifest: rawsync.Manifest{
@@ -124,39 +125,26 @@ func replicaCandidate(path string, size int64) Candidate {
 	}}
 }
 
-func TestMissingReplicaBlocksNativeRemoval(t *testing.T) {
+func TestNativeRemovalRequiresReader(t *testing.T) {
 	t.Parallel()
-	ctx := t.Context()
-	path := filepath.Join(t.TempDir(), "session.jsonl")
-	require.NoError(t, os.WriteFile(path, []byte("abc"), 0o600))
-	old := time.Unix(100, 0)
-	require.NoError(t, os.Chtimes(path, old, old))
-	candidates := []Candidate{replicaCandidate(path, 3)}
-	policy := raws3.Retention{OlderThan: time.Hour}
-	rows, err := Run(ctx, &raws3.Store{}, nil, Protection{}, "", policy, "", candidates, nil)
-	require.NoError(t, err)
-	require.Len(t, rows, 1)
-	require.Equal(t, "deferred", rows[0].Action)
-	require.Contains(t, rows[0].Reason, "replica required")
-	policy.Apply = true
-	_, err = Run(ctx, &raws3.Store{}, nil, Protection{}, "", policy, "", candidates, nil)
-	require.ErrorContains(t, err, "replica required")
-	require.FileExists(t, path)
+	_, err := Run(t.Context(), nil, "", raws3.Retention{OlderThan: time.Hour}, "", nil, nil)
+	require.ErrorContains(t, err, "archive reader")
 }
 
-func TestNativeReplicaFailuresPreserveOriginal(t *testing.T) {
+func TestNativeRecoveryFailuresPreserveOriginal(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name             string
-		primary, replica countingReader
-		reason           string
+		name      string
+		reader    countingReader
+		failCheck int
+		preview   bool
+		reason    string
 	}{
-		{name: "expired before restore", reason: "receipt expired"},
-		{name: "offline", replica: countingReader{offline: true}, reason: "replica recovery failed"},
-		{name: "different bytes", replica: countingReader{content: "xyz"}, reason: "bytes differ"},
-		{name: "primary marker removed", primary: countingReader{noMarker: true}, reason: "primary archive marker"},
-		{name: "replica marker removed", replica: countingReader{noMarker: true}, reason: "replica archive marker"},
-		{name: "expired during rescan", reason: "receipt expired"},
+		{name: "before restore", failCheck: 1, reason: "checkpoint changed"},
+		{name: "offline", reader: countingReader{offline: true}, reason: "archive recovery failed"},
+		{name: "wrong length", reader: countingReader{content: "abcd"}, reason: "archive recovery failed"},
+		{name: "wrong selection", reader: countingReader{badSelection: true}, reason: "archive recovery failed"},
+		{name: "during preview restore", preview: true, failCheck: 2, reason: "checkpoint changed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -165,30 +153,31 @@ func TestNativeReplicaFailuresPreserveOriginal(t *testing.T) {
 			require.NoError(t, os.WriteFile(path, []byte("abc"), 0o600))
 			old := time.Unix(100, 0)
 			require.NoError(t, os.Chtimes(path, old, old))
-			c := replicaCandidate(path, 3)
+			c := removalCandidate(path, 3)
 			journal := Journal(filepath.Join(dir, "journal"))
-			expired := tc.name == "expired before restore"
-			v := verification{primary: &tc.primary, replica: &tc.replica, protect: func(_ context.Context, rev raws3.Revision) error {
+			checks := 0
+			tc.reader.check = func(_ context.Context, rev raws3.Revision) error {
 				require.Equal(t, c.Revision.ID, rev.ID)
-				if expired {
-					return errors.New("receipt expired")
+				checks++
+				if checks == tc.failCheck {
+					return errors.New("checkpoint changed")
 				}
 				return nil
-			}}
-			scan := func(context.Context, string) ([]Candidate, error) {
-				require.Equal(t, "expired during rescan", tc.name)
-				expired = true
-				return []Candidate{c}, nil
 			}
-			policy := raws3.Retention{Apply: true, OlderThan: time.Hour}
-			rows, err := v.run(t.Context(), journal, policy, "", []Candidate{c}, scan)
+			scan := func(context.Context, string) ([]Candidate, error) {
+				require.FailNow(t, "unexpected scan after failed archive verification")
+				return nil, nil
+			}
+			policy := raws3.Retention{Apply: !tc.preview, OlderThan: time.Nanosecond}
+			rows, err := run(t.Context(), &tc.reader, journal, policy, "", []Candidate{c}, scan)
 			require.Error(t, err)
 			require.Len(t, rows, 1)
 			require.Equal(t, "deferred", rows[0].Action)
 			require.Contains(t, rows[0].Reason, tc.reason)
-			if tc.name == "expired before restore" {
-				require.Zero(t, tc.primary.calls)
-				require.Zero(t, tc.replica.calls)
+			if tc.failCheck == 1 {
+				require.Zero(t, tc.reader.calls)
+			} else {
+				require.Equal(t, 1, tc.reader.calls)
 			}
 			require.NoDirExists(t, string(journal))
 			b, err := os.ReadFile(path)
@@ -196,4 +185,16 @@ func TestNativeReplicaFailuresPreserveOriginal(t *testing.T) {
 			require.Equal(t, "abc", string(b))
 		})
 	}
+}
+
+func TestMissingNativeFileSkipsRecovery(t *testing.T) {
+	t.Parallel()
+	c := removalCandidate(filepath.Join(t.TempDir(), "missing.jsonl"), 3)
+	reader := &countingReader{}
+	policy := raws3.Retention{OlderThan: time.Hour}
+	rows, err := run(t.Context(), reader, "", policy, "", []Candidate{c}, nil)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, "deferred", rows[0].Action)
+	require.Zero(t, reader.calls)
 }

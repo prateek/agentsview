@@ -29,9 +29,9 @@ type (
 )
 
 var (
-	errProtectionChanged = errors.New("protection changed during local staging")
-	errNativeStaged      = errors.New("native staging requires recovery")
-	errNativePending     = errors.New("interrupted native eviction, use s3-evict-native --recover and inspect s3-native-eviction in the data directory")
+	errArchiveChanged = errors.New("archive verification failed during local staging")
+	errNativeStaged   = errors.New("native staging requires recovery")
+	errNativePending  = errors.New("interrupted native eviction, use s3-evict-native --recover and inspect s3-native-eviction in the data directory")
 )
 
 func (j Journal) path(name string) string { return filepath.Join(string(j), name) }
@@ -168,7 +168,7 @@ func (j Journal) apply(ctx context.Context, c Candidate, digest [32]byte, before
 	}
 	if err != nil {
 		row.Reason = err.Error()
-		if errors.Is(err, errProtectionChanged) {
+		if errors.Is(err, errArchiveChanged) {
 			return errors.Join(err, j.finish(intent, row.Action))
 		}
 	}

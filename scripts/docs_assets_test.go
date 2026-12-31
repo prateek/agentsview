@@ -590,7 +590,6 @@ var builtDocsRoutes = func() []string {
 		"filesystem-sync",
 		"pg-sync",
 		"hosted-raw-sync",
-		"s3-protection",
 		"clickhouse-sync",
 	}
 	routes := []string{"/", "/guide/", "/docs/"}
